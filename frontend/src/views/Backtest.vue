@@ -10,110 +10,109 @@
           </el-button>
         </div>
       </template>
-      
-      <el-table :data="backtests" style="width: 100%">
-        <el-table-column prop="name" label="回测名称" width="200" />
-        <el-table-column prop="strategy_name" label="策略" width="150" />
-        <el-table-column prop="date_range" label="回测区间" width="250" />
-        <el-table-column prop="initial_capital" label="初始资金" width="120">
-          <template #default="{ row }">
-            {{ row.initial_capital.toLocaleString() }}
-          </template>
+
+      <el-table :data="backtests" v-loading="loading" style="width: 100%">
+        <el-table-column prop="name" label="回测名称" min-width="160" />
+        <el-table-column prop="strategy_name" label="策略" width="140" />
+        <el-table-column label="回测区间" width="240">
+          <template #default="{ row }">{{ row.start_date }} 至 {{ row.end_date }}</template>
         </el-table-column>
-        <el-table-column prop="total_return" label="总收益" width="120">
+        <el-table-column label="初始资金" width="120">
+          <template #default="{ row }">{{ Number(row.initial_capital).toLocaleString() }}</template>
+        </el-table-column>
+        <el-table-column label="总收益" width="110">
           <template #default="{ row }">
-            <span :class="row.total_return >= 0 ? 'positive' : 'negative'">
-              {{ row.total_return >= 0 ? '+' : '' }}{{ row.total_return.toFixed(2) }}%
+            <span :class="Number(row.total_return) >= 0 ? 'positive' : 'negative'">
+              {{ Number(row.total_return) >= 0 ? '+' : '' }}{{ Number(row.total_return).toFixed(2) }}%
             </span>
           </template>
         </el-table-column>
         <el-table-column prop="sharpe_ratio" label="夏普比率" width="100" />
-        <el-table-column prop="max_drawdown" label="最大回撤" width="100">
+        <el-table-column label="最大回撤" width="100">
           <template #default="{ row }">
-            <span class="negative">{{ row.max_drawdown.toFixed(2) }}%</span>
+            <span class="negative">{{ Number(row.max_drawdown).toFixed(2) }}%</span>
           </template>
         </el-table-column>
-        <el-table-column prop="status" label="状态" width="100">
+        <el-table-column label="状态" width="100">
           <template #default="{ row }">
-            <el-tag :type="statusTypes[row.status].type">
-              {{ statusTypes[row.status].label }}
-            </el-tag>
+            <el-tag :type="statusTypes[row.status]?.type || 'info'">{{ statusTypes[row.status]?.label || row.status }}</el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="180" fixed="right">
+        <el-table-column label="操作" width="160" fixed="right">
           <template #default="{ row }">
-            <el-button type="primary" size="small" @click="viewResult(row)">
-              查看
-            </el-button>
-            <el-button 
-              v-if="row.status === 'completed'" 
-              type="success" 
-              size="small" 
+            <el-button type="primary" size="small" @click="viewResult(row)">查看</el-button>
+            <el-button
+              v-if="row.status === 'completed'"
+              type="success" size="small" :loading="row._running"
               @click="runBacktest(row)"
-            >
-              重跑
-            </el-button>
+            >重跑</el-button>
           </template>
         </el-table-column>
       </el-table>
+      <el-empty v-if="!loading && !backtests.length" description="暂无回测记录，点击右上角新建" />
     </el-card>
 
     <!-- 回测结果对话框 -->
-    <el-dialog v-model="showResult" title="回测结果" width="90%" top="5vh">
+    <el-dialog v-model="showResult" title="回测结果" width="92%" top="5vh">
       <div class="backtest-result" v-if="selectedBacktest">
         <el-row :gutter="20">
           <el-col :span="6">
-            <el-statistic title="总收益率" :value="selectedBacktest.total_return" suffix="%" />
+            <el-statistic title="总收益率" :value="Number(selectedBacktest.total_return)" :precision="2" suffix="%" />
           </el-col>
           <el-col :span="6">
-            <el-statistic title="年化收益率" :value="selectedBacktest.annual_return" suffix="%" />
+            <el-statistic title="年化收益率" :value="Number(selectedBacktest.annual_return || 0)" :precision="2" suffix="%" />
           </el-col>
           <el-col :span="6">
-            <el-statistic title="夏普比率" :value="selectedBacktest.sharpe_ratio" :precision="2" />
+            <el-statistic title="夏普比率" :value="Number(selectedBacktest.sharpe_ratio || 0)" :precision="2" />
           </el-col>
           <el-col :span="6">
-            <el-statistic title="最大回撤" :value="selectedBacktest.max_drawdown" suffix="%" />
+            <el-statistic title="最大回撤" :value="Number(selectedBacktest.max_drawdown)" :precision="2" suffix="%" />
           </el-col>
         </el-row>
-        
+
         <el-row :gutter="20" style="margin-top: 20px;">
           <el-col :span="24">
-            <div class="chart-placeholder" style="height: 300px; background: #f5f7fa; display: flex; align-items: center; justify-content: center; border-radius: 4px;">
-              资金曲线图表（ECharts）
-            </div>
+            <el-card>
+              <template #header>资金曲线</template>
+              <div ref="equityChart" class="equity-chart"></div>
+            </el-card>
           </el-col>
         </el-row>
-        
+
         <el-row :gutter="20" style="margin-top: 20px;">
           <el-col :span="12">
             <el-card>
               <template #header>交易统计</template>
               <el-descriptions :column="2" border>
-                <el-descriptions-item label="总交易次数">{{ selectedBacktest.total_trades }}</el-descriptions-item>
-                <el-descriptions-item label="胜率">{{ selectedBacktest.win_rate.toFixed(2) }}%</el-descriptions-item>
-                <el-descriptions-item label="盈亏比">{{ selectedBacktest.profit_loss_ratio.toFixed(2) }}</el-descriptions-item>
-                <el-descriptions-item label="平均持仓天数">2.5</el-descriptions-item>
+                <el-descriptions-item label="总交易次数">{{ selectedBacktest.total_trades || 0 }}</el-descriptions-item>
+                <el-descriptions-item label="胜率">{{ Number(selectedBacktest.win_rate || 0).toFixed(2) }}%</el-descriptions-item>
+                <el-descriptions-item label="盈亏比">{{ Number(selectedBacktest.profit_loss_ratio || 0).toFixed(2) }}</el-descriptions-item>
+                <el-descriptions-item label="最终资产">¥{{ Number(selectedBacktest.final_capital || 0).toLocaleString() }}</el-descriptions-item>
               </el-descriptions>
             </el-card>
           </el-col>
           <el-col :span="12">
             <el-card>
               <template #header>最近交易</template>
-              <el-table :data="recentTrades" style="width: 100%" max-height="200">
-                <el-table-column prop="time" label="时间" width="160" />
-                <el-table-column prop="stock" label="股票" width="100" />
-                <el-table-column prop="direction" label="方向" width="80">
+              <el-table :data="recentTrades" style="width: 100%" max-height="220">
+                <el-table-column label="时间" width="160">
+                  <template #default="{ row }">{{ fmtTime(row.timestamp) }}</template>
+                </el-table-column>
+                <el-table-column prop="stock_code" label="股票" width="100" />
+                <el-table-column label="方向" width="80">
                   <template #default="{ row }">
                     <el-tag :type="row.direction === 'buy' ? 'danger' : 'success'" size="small">
                       {{ row.direction === 'buy' ? '买' : '卖' }}
                     </el-tag>
                   </template>
                 </el-table-column>
-                <el-table-column prop="price" label="价格" />
-                <el-table-column prop="pnl" label="盈亏">
+                <el-table-column label="价格" width="100">
+                  <template #default="{ row }">{{ Number(row.price).toFixed(2) }}</template>
+                </el-table-column>
+                <el-table-column label="盈亏">
                   <template #default="{ row }">
-                    <span :class="row.pnl >= 0 ? 'positive' : 'negative'">
-                      {{ row.pnl >= 0 ? '+' : '' }}{{ row.pnl.toFixed(2) }}
+                    <span :class="Number(row.profit_loss || 0) >= 0 ? 'positive' : 'negative'">
+                      {{ Number(row.profit_loss || 0) >= 0 ? '+' : '' }}{{ Number(row.profit_loss || 0).toFixed(2) }}
                     </span>
                   </template>
                 </el-table-column>
@@ -125,19 +124,14 @@
     </el-dialog>
 
     <!-- 新建回测对话框 -->
-    <el-dialog v-model="showDialog" title="新建回测" width="500px">
+    <el-dialog v-model="showDialog" title="新建回测" width="520px">
       <el-form :model="form" label-width="100px">
         <el-form-item label="回测名称">
-          <el-input v-model="form.name" placeholder="请输入回测名称" />
+          <el-input v-model="form.name" placeholder="如：均线策略-2026H1" />
         </el-form-item>
         <el-form-item label="选择策略">
           <el-select v-model="form.strategy_id" placeholder="请选择策略" style="width: 100%;">
-            <el-option 
-              v-for="s in availableStrategies" 
-              :key="s.id" 
-              :label="s.name" 
-              :value="s.id" 
-            />
+            <el-option v-for="s in availableStrategies" :key="s.id" :label="s.name" :value="s.id" />
           </el-select>
         </el-form-item>
         <el-form-item label="回测区间">
@@ -162,15 +156,18 @@
       </el-form>
       <template #footer>
         <el-button @click="showDialog = false">取消</el-button>
-        <el-button type="primary" @click="createBacktest">开始回测</el-button>
+        <el-button type="primary" :loading="submitting" @click="createBacktest">开始回测</el-button>
       </template>
     </el-dialog>
   </div>
 </template>
 
 <script setup>
-import { ref, reactive } from 'vue'
+import { ref, reactive, onMounted, nextTick } from 'vue'
 import { ElMessage } from 'element-plus'
+import * as echarts from 'echarts'
+import dayjs from 'dayjs'
+import api from '@/api'
 
 const statusTypes = {
   pending: { label: '等待中', type: 'info' },
@@ -179,9 +176,16 @@ const statusTypes = {
   failed: { label: '失败', type: 'danger' },
 }
 
+const loading = ref(false)
 const showDialog = ref(false)
+const submitting = ref(false)
 const showResult = ref(false)
 const selectedBacktest = ref(null)
+const equityChart = ref(null)
+
+const backtests = ref([])
+const recentTrades = ref([])
+const availableStrategies = ref([])
 
 const form = reactive({
   name: '',
@@ -192,87 +196,107 @@ const form = reactive({
   slippage_rate: 0.001,
 })
 
-const availableStrategies = [
-  { id: 1, name: '均线策略' },
-  { id: 2, name: 'RSI均值回归' },
-  { id: 3, name: '动量突破' },
-]
+const fmtTime = (t) => (t ? String(t).slice(0, 19).replace('T', ' ') : '—')
 
-const backtests = ref([
-  { 
-    id: 1, 
-    name: '均线策略回测1', 
-    strategy_name: '均线策略', 
-    date_range: '2026-01-01 至 2026-03-31',
-    initial_capital: 100000,
-    total_return: 15.32,
-    annual_return: 61.28,
-    sharpe_ratio: 1.85,
-    max_drawdown: -8.52,
-    total_trades: 45,
-    win_rate: 62.22,
-    profit_loss_ratio: 1.85,
-    status: 'completed',
-  },
-  { 
-    id: 2, 
-    name: 'RSI策略回测1', 
-    strategy_name: 'RSI均值回归', 
-    date_range: '2026-01-01 至 2026-03-31',
-    initial_capital: 100000,
-    total_return: 8.65,
-    annual_return: 34.60,
-    sharpe_ratio: 1.23,
-    max_drawdown: -12.35,
-    total_trades: 78,
-    win_rate: 58.97,
-    profit_loss_ratio: 1.45,
-    status: 'completed',
-  },
-])
-
-const recentTrades = ref([
-  { time: '2026-03-31 14:55:00', stock: '000001', direction: 'sell', price: 12.45, pnl: 2.35 },
-  { time: '2026-03-31 10:30:00', stock: '000001', direction: 'buy', price: 12.15, pnl: 0 },
-  { time: '2026-03-30 14:50:00', stock: '600519', direction: 'sell', price: 1685.00, pnl: 5.50 },
-])
-
-const viewResult = (row) => {
-  selectedBacktest.value = row
-  showResult.value = true
+async function loadBacktests() {
+  loading.value = true
+  try {
+    const res = await api.get('/backtests/')
+    backtests.value = res.results || res || []
+  } catch (e) {
+    ElMessage.error('加载回测列表失败')
+  } finally {
+    loading.value = false
+  }
 }
 
-const runBacktest = (row) => {
-  row.status = 'running'
-  ElMessage.info('回测任务已提交')
+async function loadStrategies() {
+  try {
+    const res = await api.get('/strategies/')
+    availableStrategies.value = res.results || res || []
+  } catch (e) {
+    availableStrategies.value = []
+  }
 }
 
-const createBacktest = () => {
-  if (!form.name || !form.strategy_id || !form.dateRange) {
-    ElMessage.warning('请填写必填项')
+async function viewResult(row) {
+  try {
+    const detail = await api.get(`/backtests/${row.id}/`)
+    selectedBacktest.value = detail
+    showResult.value = true
+
+    const tRes = await api.get(`/backtests/${row.id}/trades/`)
+    recentTrades.value = tRes.results || tRes || []
+
+    const eRes = await api.get(`/backtests/${row.id}/equity/`)
+    const equity = eRes.results || eRes || []
+    nextTick(() => drawEquity(equity))
+  } catch (e) {
+    ElMessage.error('加载回测详情失败')
+  }
+}
+
+function drawEquity(equity) {
+  if (!equityChart.value) return
+  const chart = echarts.init(equityChart.value)
+  const x = equity.map(e => (e.timestamp ? String(e.timestamp).slice(0, 16) : ''))
+  const y = equity.map(e => Number(e.equity || 0))
+  chart.setOption({
+    tooltip: { trigger: 'axis' },
+    grid: { left: 70, right: 30, top: 30, bottom: 40 },
+    xAxis: { type: 'category', data: x, axisLabel: { rotate: 30 } },
+    yAxis: { type: 'value', name: '净值(元)', scale: true },
+    series: [{ name: '资金曲线', type: 'line', data: y, smooth: true, itemStyle: { color: '#0e8f6f' }, areaStyle: { opacity: 0.08 } }],
+  })
+}
+
+async function runBacktest(row) {
+  row._running = true
+  try {
+    await api.post(`/backtests/${row.id}/run/`)
+    ElMessage.success('已重新运行回测')
+    await loadBacktests()
+    await viewResult(row)
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.message || '重跑失败')
+  } finally {
+    row._running = false
+  }
+}
+
+async function createBacktest() {
+  if (!form.name || !form.strategy_id || !form.dateRange || form.dateRange.length !== 2) {
+    ElMessage.warning('请填写回测名称、策略和区间')
     return
   }
-  
-  const strategy = availableStrategies.find(s => s.id === form.strategy_id)
-  backtests.value.push({
-    id: Date.now(),
-    name: form.name,
-    strategy_name: strategy.name,
-    date_range: `${form.dateRange[0]} 至 ${form.dateRange[1]}`,
-    initial_capital: form.initial_capital,
-    total_return: 0,
-    annual_return: 0,
-    sharpe_ratio: 0,
-    max_drawdown: 0,
-    total_trades: 0,
-    win_rate: 0,
-    profit_loss_ratio: 0,
-    status: 'pending',
-  })
-  
-  showDialog.value = false
-  ElMessage.success('回测任务已创建')
+  submitting.value = true
+  try {
+    await api.post('/backtests/', {
+      name: form.name,
+      strategy: form.strategy_id,
+      start_date: dayjs(form.dateRange[0]).format('YYYY-MM-DD'),
+      end_date: dayjs(form.dateRange[1]).format('YYYY-MM-DD'),
+      initial_capital: form.initial_capital,
+      commission_rate: form.commission_rate,
+      slippage_rate: form.slippage_rate,
+    })
+    ElMessage.success('回测已创建并运行')
+    showDialog.value = false
+    form.name = ''
+    form.strategy_id = null
+    form.dateRange = []
+    await loadBacktests()
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.message || JSON.stringify(e?.response?.data) || '创建失败')
+  } finally {
+    submitting.value = false
+  }
 }
+
+onMounted(() => {
+  loadBacktests()
+  loadStrategies()
+})
 </script>
 
 <style lang="scss" scoped>
@@ -282,19 +306,14 @@ const createBacktest = () => {
     justify-content: space-between;
     align-items: center;
   }
-  
-  .positive {
-    color: var(--am-up, #d5443a);
-  }
-  
-  .negative {
-    color: var(--am-down, #0f9d68);
-  }
-  
+
+  .positive { color: var(--am-up, #d5443a); }
+  .negative { color: var(--am-down, #0f9d68); }
+
+  .equity-chart { height: 340px; }
+
   .backtest-result {
-    .el-statistic {
-      text-align: center;
-    }
+    .el-statistic { text-align: center; }
   }
 }
 </style>
