@@ -11,21 +11,30 @@ logger = logging.getLogger(__name__)
 
 
 class BacktestEngine:
-    """回测引擎"""
+    """回测引擎（成交逻辑与实盘组合级风控对齐）"""
 
     def __init__(self, strategy_type, params=None, initial_capital=100000,
-                 commission_rate=0.0003, slippage_rate=0.001):
+                 commission_rate=0.0003, slippage_rate=0.001, risk_config=None):
         self.strategy = get_strategy(strategy_type, params)
         self.initial_capital = initial_capital
         self.capital = initial_capital
         self.commission_rate = commission_rate
         self.slippage_rate = slippage_rate
+        # 组合级风控（对齐实盘 Account 约束；默认仅启用硬规则，软约束由调用方按需开启）
+        rc = risk_config or {}
+        self.max_positions = rc.get('max_positions', 20)
+        self.max_position_pct = rc.get('max_position_pct', 100.0)  # 单票仓位上限%，100=不限
+        self.max_daily_loss_pct = rc.get('max_daily_loss_pct', 0.0)  # 日亏损熔断%，0=不熔断
+        self.enforce_t1 = rc.get('enforce_t1', True)  # T+1：当日买入不可当日卖
+        self.block_suspended = rc.get('block_suspended', True)  # 停牌/ST/退市过滤
         self.cash = initial_capital
         self.positions = {}
         self.trades = []
         self.equity_curve = []
         self.total_commission = Decimal(0)
         self.total_stamp_duty = Decimal(0)
+        self._last_date = None
+        self.day_start_equity = initial_capital
 
     def run(self, df):
         """运行回测"""
@@ -41,11 +50,24 @@ class BacktestEngine:
         self.equity_curve = []
         self.total_commission = Decimal(0)
         self.total_stamp_duty = Decimal(0)
+        self._last_date = None
+        self.day_start_equity = self.initial_capital
 
         # 按时间顺序处理每个K线
         for i in range(len(df)):
             row = df.iloc[i]
             timestamp = row['timestamp']
+            # T+1 解冻 + 当日权益基准（用于日亏损熔断）
+            row_date = timestamp.date() if hasattr(timestamp, 'date') else None
+            if row_date != self._last_date:
+                self._last_date = row_date
+                self.day_start_equity = self._equity()
+            # T+1：跨日后当日买入转为可用
+            if self.enforce_t1:
+                for pos in self.positions.values():
+                    if pos.get('frozen', 0) > 0 and pos.get('buy_date') != row_date:
+                        pos['available'] = pos.get('available', 0) + pos['frozen']
+                        pos['frozen'] = 0
             close = float(row['close'])
             high = float(row.get('high', close))
             low = float(row.get('low', close))
@@ -97,8 +119,29 @@ class BacktestEngine:
             self._sell(signal, price, row)
 
     def _buy(self, signal, price, row):
-        """买入"""
+        """买入（对齐实盘组合级风控）"""
         stock_code = row.get('stock_code', '000000')
+        timestamp = row.get('timestamp')
+        row_date = timestamp.date() if hasattr(timestamp, 'date') else None
+
+        # 停牌 / ST / 退市过滤
+        if self.block_suspended:
+            from trading.risk import get_stock_tradeability
+            block_buy, _, reason = get_stock_tradeability(stock_code)
+            if block_buy:
+                logger.info(f"买入拦截(不可交易): {stock_code} {reason}")
+                return
+
+        # 持仓数上限
+        if stock_code not in self.positions and len(self.positions) >= self.max_positions:
+            logger.info(f"买入拦截(持仓数达上限 {self.max_positions}): {stock_code}")
+            return
+
+        # 日亏损熔断（仅拦买入）
+        if self._daily_loss_hit():
+            logger.info(f"买入拦截(日亏损达 {self.max_daily_loss_pct}% 熔断): {stock_code}")
+            return
+
         if stock_code in self.positions and self.positions[stock_code]['quantity'] > 0:
             return
 
@@ -119,9 +162,23 @@ class BacktestEngine:
             commission = max(amount * self.commission_rate, 5)
             total_cost = amount + commission
 
+        # 单票仓位上限%（组合约束）
+        if self.max_position_pct < 100:
+            equity = self._equity() + amount
+            pct = (amount / equity * 100) if equity > 0 else 0
+            if pct > self.max_position_pct:
+                logger.info(f"买入拦截(单票仓位 {pct:.1f}% > {self.max_position_pct}%): {stock_code}")
+                return
+
         self.cash -= total_cost
+        # T+1：当日买入进入冻结，次日解冻为可用
+        frozen = quantity if self.enforce_t1 else 0
+        available = 0 if self.enforce_t1 else quantity
         self.positions[stock_code] = {
             'quantity': quantity,
+            'available': available,
+            'frozen': frozen,
+            'buy_date': row_date,
             'avg_cost': price,
             'current_price': price,
             'market_value': amount,
@@ -129,7 +186,7 @@ class BacktestEngine:
         }
 
         self.trades.append({
-            'timestamp': row['timestamp'],
+            'timestamp': timestamp,
             'stock_code': stock_code,
             'direction': 'buy',
             'price': price,
@@ -142,13 +199,31 @@ class BacktestEngine:
         self.total_commission += Decimal(str(commission))
 
     def _sell(self, signal, price, row):
-        """卖出"""
+        """卖出（对齐实盘 T+1 与停牌过滤）"""
         stock_code = row.get('stock_code', '000000')
+        timestamp = row.get('timestamp')
+
+        # 停牌 / ST / 退市过滤
+        if self.block_suspended:
+            from trading.risk import get_stock_tradeability
+            _, block_sell, reason = get_stock_tradeability(stock_code)
+            if block_sell:
+                logger.info(f"卖出拦截(不可交易): {stock_code} {reason}")
+                return
+
         if stock_code not in self.positions:
             return
 
         pos = self.positions[stock_code]
-        quantity = pos['quantity']
+        # T+1：只卖可用持仓（当日买入不可卖）
+        if self.enforce_t1:
+            quantity = pos.get('available', 0)
+        else:
+            quantity = pos['quantity']
+        if quantity <= 0:
+            logger.info(f"卖出拦截(T+1 无可卖持仓): {stock_code}")
+            return
+
         amount = quantity * price
         commission = max(amount * self.commission_rate, 5)
         stamp_duty = amount * 0.001
@@ -159,10 +234,14 @@ class BacktestEngine:
         profit_loss_pct = profit_loss / cost_basis * 100 if cost_basis > 0 else 0
 
         self.cash += amount - total_cost
-        del self.positions[stock_code]
+        # 扣减持仓（可用优先，冻结保留到次日）
+        pos['available'] -= quantity
+        pos['quantity'] -= quantity
+        if pos['quantity'] <= 0:
+            del self.positions[stock_code]
 
         self.trades.append({
-            'timestamp': row['timestamp'],
+            'timestamp': timestamp,
             'stock_code': stock_code,
             'direction': 'sell',
             'price': price,
@@ -176,6 +255,21 @@ class BacktestEngine:
 
         self.total_commission += Decimal(str(commission))
         self.total_stamp_duty += Decimal(str(stamp_duty))
+
+    def _equity(self):
+        """当前总权益 = 现金 + 持仓市值。"""
+        mv = sum(p.get('market_value', 0) for p in self.positions.values())
+        return self.cash + mv
+
+    def _daily_loss_hit(self):
+        """日亏损熔断：当前权益相对「当日起始权益」回撤超阈值则停买。"""
+        if self.max_daily_loss_pct <= 0:
+            return False
+        base = self.day_start_equity or self.initial_capital
+        if base <= 0:
+            return False
+        loss = (base - self._equity()) / base
+        return loss >= self.max_daily_loss_pct / 100
 
     def _check_stop_loss(self, row):
         """检查止损"""
@@ -289,13 +383,14 @@ class MultiStockBacktest:
 
 
 def run_backtest(strategy_type, df, params=None, initial_capital=100000,
-                 commission_rate=0.0003, slippage_rate=0.001):
-    """便捷方法：运行回测"""
+                 commission_rate=0.0003, slippage_rate=0.001, risk_config=None):
+    """便捷方法：运行回测（risk_config 传组合级风控参数以对齐实盘）"""
     engine = BacktestEngine(
         strategy_type=strategy_type,
         params=params,
         initial_capital=initial_capital,
         commission_rate=commission_rate,
         slippage_rate=slippage_rate,
+        risk_config=risk_config,
     )
     return engine.run(df)

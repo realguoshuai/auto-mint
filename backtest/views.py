@@ -88,6 +88,13 @@ class BacktestViewSet(viewsets.ModelViewSet):
             df.columns = ['stock_code', 'timestamp', 'open', 'high', 'low', 'close', 'volume']
             df = df.sort_values('timestamp').reset_index(drop=True)
 
+            # 风控配置：对齐实盘组合级风控；从策略参数 risk 键读取，缺省仅启用硬规则
+            risk_config = {}
+            try:
+                risk_config = (params or {}).get('risk', {}) or {}
+            except Exception:
+                risk_config = {}
+
             # 执行回测
             result = run_backtest(
                 strategy_type=strategy.type,
@@ -96,6 +103,7 @@ class BacktestViewSet(viewsets.ModelViewSet):
                 initial_capital=float(backtest.initial_capital),
                 commission_rate=float(backtest.commission_rate),
                 slippage_rate=float(backtest.slippage_rate),
+                risk_config=risk_config or None,
             )
 
             if result is None:
