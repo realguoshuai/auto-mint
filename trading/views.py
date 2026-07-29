@@ -11,6 +11,7 @@ from .serializers import (
 from .broker import get_broker, reset_broker
 from .exits import monitor_account, close_position
 from .reconcile import reconcile_account
+from .risk import is_near_market_close
 from data.models import Stock
 from strategy.models import Signal
 from strategy.scanner import scan_all
@@ -96,18 +97,37 @@ class AccountViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post'])
     def auto_trade(self, request, pk=None):
-        """半自动：扫描待执行信号并自动买入（受 auto_execute / 每日上限 / 风控闸门约束）。"""
+        """半自动：扫描待执行信号并自动下单（受 auto_execute / 每日上限 / 风控闸门 / 收盘停买约束）。
+
+        底仓 ticking 模型：卖出仅针对账户「昨日可用持仓」，当日买入锁定至次日；
+        side 可指定 buy / sell / both（默认 both）。
+        """
         account = self.get_object()
         if not account.auto_execute:
             return Response({'code': 400, 'message': '该账户未开启自动交易，请先在账户设置中打开「自动交易」'},
                             status=status.HTTP_400_BAD_REQUEST)
+        side = (request.data.get('side') or 'both').lower()
+        if side not in ('buy', 'sell', 'both'):
+            return Response({'code': 400, 'message': 'side 仅支持 buy / sell / both'},
+                            status=status.HTTP_400_BAD_REQUEST)
         today = dj_timezone.localdate()
-        scan_all(trade_date=today, save=True)
+        # 传入账户：扫描时对卖信号按可用持仓过滤（底仓 ticking 语义）
+        scan_all(trade_date=today, save=True, account=account)
         limit = account.max_daily_trades
         done = Order.objects.filter(account=account, created_at__date=today).count()
         results = []
         executed = 0
-        for sig in Signal.objects.filter(status='pending', signal_type='buy').select_related('stock'):
+        sig_filter = {'status': 'pending'}
+        if side == 'buy':
+            sig_filter['signal_type'] = 'buy'
+        elif side == 'sell':
+            sig_filter['signal_type'] = 'sell'
+        # side == 'both' -> 不过滤 signal_type，买+卖都处理
+        for sig in Signal.objects.filter(**sig_filter).select_related('stock', 'strategy'):
+            # 临近收盘停止新开仓，但卖出仍可执行（底仓 ticking）
+            if sig.signal_type == 'buy' and is_near_market_close():
+                results.append({'stock_code': sig.stock.code, 'status': 'skipped', 'message': '临近收盘，停止新开仓'})
+                continue
             if limit and done + executed >= limit:
                 results.append({'stock_code': sig.stock.code, 'status': 'skipped', 'message': '已达每日上限'})
                 continue

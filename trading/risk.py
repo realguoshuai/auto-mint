@@ -9,6 +9,7 @@
 
 仅做下单前的硬性校验，不含止损/止盈等策略层逻辑（后续可扩展）。
 """
+from datetime import datetime
 from decimal import Decimal
 
 from trading.broker import get_broker
@@ -81,3 +82,17 @@ def assess_order(account, stock_code, direction, price, quantity=None,
         return True, 'ok', qty
 
     return False, f'不支持的方向: {direction}', 0
+
+
+def is_near_market_close(buffer_minutes=5):
+    """交易日临近收盘时返回 True（用于自动交易临近收盘停止新开仓）。
+
+    仅周一~周五生效；默认 15:00 前 5 分钟内返回 True。
+    底仓 ticking 模型下，临近收盘仍允许卖出（释放昨日可用持仓），只拦买入。
+    """
+    now = datetime.now()
+    if now.weekday() >= 5:  # 周末无交易
+        return False
+    close = datetime(now.year, now.month, now.day, 15, 0)
+    delta = (close - now).total_seconds()
+    return 0 <= delta <= buffer_minutes * 60

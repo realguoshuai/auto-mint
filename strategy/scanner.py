@@ -77,8 +77,12 @@ def _signal_exists_today(strategy, stock, signal_type, day):
     ).exclude(status__in=['rejected', 'ignored']).exists()
 
 
-def scan_strategy(strategy, trade_date=None, save=True):
-    """扫描单个策略，返回 {total_signals, created, skipped, errors}。"""
+def scan_strategy(strategy, trade_date=None, save=True, account=None):
+    """扫描单个策略，返回 {total_signals, created, skipped, errors}。
+
+    account 可选：传入后进入「底仓 ticking」模式——卖信号只在账户持有
+    「昨日可用持仓」的标的上生成，避免对无持仓股票刷出无意义的待执行卖单。
+    """
     if trade_date is None:
         trade_date = timezone.localdate()
 
@@ -87,6 +91,19 @@ def scan_strategy(strategy, trade_date=None, save=True):
     if not codes:
         return {'strategy': strategy.name, 'total_signals': 0, 'created': 0,
                 'skipped': 0, 'errors': 0, 'reason': '策略未关联股票'}
+
+    # 「底仓 ticking」模式：预取账户可用（昨日）持仓，卖信号只针对可卖标的
+    held_available = {}
+    if account is not None:
+        try:
+            from trading.broker import get_broker
+            _b = get_broker(account_id=account.account_id, broker_type=account.broker)
+            held_available = {
+                p['stock_code']: int(p.get('available_quantity', 0) or 0)
+                for p in (_b.get_account_info().get('positions') or [])
+            }
+        except Exception as e:
+            logger.warning('预取账户可用持仓失败，卖信号不做持仓过滤: %s', e)
 
     bars_map = _fetch_bars_df(codes, trade_date)
     if not bars_map:
@@ -117,10 +134,15 @@ def scan_strategy(strategy, trade_date=None, save=True):
 
         total += len(signals)
         for sig in signals:
+            stype = sig.get('type')
+            # 底仓 ticking：无昨日可用持仓的标的，跳过卖信号（避免无意义的待执行卖单）
+            if stype == 'sell' and account is not None and held_available.get(code, 0) <= 0:
+                skipped += 1
+                continue
             try:
                 # 信号时间记为扫描时刻，便于「当日信号」去重与展示
                 sig_time = timezone.now()
-                if _signal_exists_today(strategy, stock, sig['type'], trade_date):
+                if _signal_exists_today(strategy, stock, stype, trade_date):
                     skipped += 1
                     continue
                 if save:
@@ -143,10 +165,13 @@ def scan_strategy(strategy, trade_date=None, save=True):
             'skipped': skipped, 'errors': errors}
 
 
-def scan_all(trade_date=None, save=True):
-    """扫描所有启用中的策略。返回汇总列表。"""
+def scan_all(trade_date=None, save=True, account=None):
+    """扫描所有启用中的策略。返回汇总列表。
+
+    account 可选：透传给 scan_strategy 以启用「底仓 ticking」卖信号过滤。
+    """
     strategies = Strategy.objects.filter(is_active=True)
     summary = []
     for strategy in strategies:
-        summary.append(scan_strategy(strategy, trade_date=trade_date, save=save))
+        summary.append(scan_strategy(strategy, trade_date=trade_date, save=save, account=account))
     return summary
