@@ -1,0 +1,67 @@
+# ===== Python / Django =====
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.eggs/
+*.egg
+
+# Virtual environments
+venv/
+venv_py38_bak/
+ENV/
+env/
+
+# Database (contains real accounts, positions, users - DO NOT COMMIT)
+*.sqlite3
+*.sqlite3-journal
+db.sqlite3
+db.sqlite3-journal
+*.db
+
+# Django runtime
+*.log
+local_settings.py
+celerybeat-schedule
+celerybeat.pid
+
+# ===== Node / Frontend =====
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# ===== Secrets / Environment (real secrets never committed) =====
+.env
+.env.*
+*.env
+# 例外：示例文件不含真实密钥，可提交
+!.env.example
+
+# ===== Test / debug artifacts (cookie jars, sessions) =====
+cj.txt
+cj2.txt
+*.cookie
+cookie.jar
+*.session
+
+# ===== WorkBuddy internal (account info, local memory) =====
+.workbuddy/
+
+# ===== OS =====
+.DS_Store
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# ===== IDE / Editors =====
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

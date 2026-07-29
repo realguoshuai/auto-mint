@@ -1,0 +1,36 @@
+# Auto-Mint 量化交易系统 - Python依赖
+
+# Django核心
+Django==4.2.29
+djangorestframework==3.15.2
+django-cors-headers==4.4.0
+django-filter==24.3
+
+# 任务队列
+celery==5.5.3
+redis==6.1.1
+
+# 数据源
+akshare>=1.14.0
+tushare>=1.4.0
+
+# 实盘交易（迅投 miniQMT）：xt_trader 由券商 QMT 客户端提供，非 PyPI 包。
+# 安装客户端后，将 客户端目录\bin.x64\Lib\site-packages 加入 PYTHONPATH 即可 import。
+# 详见 docs/qmt-setup.md
+
+# 东方财富证券适配器（个人可用路径，有封号/合规风险）：pip install easytrader
+# easytrader 通过驱动东方财富 PC 客户端下单，需先安装并登录客户端。
+
+# 数据处理
+pandas>=2.0.0
+numpy>=1.24.0
+
+# 技术指标
+ta-lib>=0.4.28
+
+# 数据库驱动（如使用PostgreSQL）
+# psycopg2-binary>=2.9.0
+
+# 工具
+python-dateutil>=2.8.0
+requests>=2.31.0

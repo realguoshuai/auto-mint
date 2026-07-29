@@ -1,0 +1,221 @@
+/* ============================================================
+   Auto-Mint 设计系统 —— 浅色高级风
+   基调：暖米白底 + 墨绿点缀 + 墨色文字，卡片圆角 + 柔和阴影
+   A 股约定：涨红 / 跌绿
+   ============================================================ */
+
+/* ---------- 设计令牌 ---------- */
+:root {
+  /* 品牌色：薄荷墨绿 */
+  --el-color-primary: #0e8f6f;
+  --el-color-primary-dark-2: #0b7259;
+  --el-color-primary-light-3: #4bb092;
+  --el-color-primary-light-5: #86c7b1;
+  --el-color-primary-light-7: #bfe1d5;
+  --el-color-primary-light-8: #d7ece4;
+  --el-color-primary-light-9: #ebf6f1;
+
+  /* 圆角与边框 */
+  --el-border-radius-base: 8px;
+  --el-border-radius-small: 6px;
+  --el-border-color: #e8e4dc;
+  --el-border-color-light: #ece9e2;
+  --el-border-color-lighter: #f0ede7;
+
+  /* 文字 */
+  --el-text-color-primary: #22302c;
+  --el-text-color-regular: #4c5a55;
+  --el-text-color-secondary: #8a948f;
+
+  /* 背景 */
+  --el-bg-color-page: #f6f5f1;
+  --el-fill-color-light: #f7f6f2;
+  --el-fill-color-lighter: #faf9f6;
+
+  /* 自定义令牌 */
+  --am-bg: #f6f5f1;             /* 页面底 */
+  --am-surface: #ffffff;        /* 卡片面 */
+  --am-sidebar: #fbfaf7;        /* 侧边栏 */
+  --am-ink: #22302c;            /* 主文字 */
+  --am-ink-2: #6d7a74;          /* 次文字 */
+  --am-line: #ece9e2;           /* 分隔线 */
+  --am-accent: #0e8f6f;         /* 点缀色 */
+  --am-accent-soft: #ebf6f1;    /* 点缀浅底 */
+  --am-up: #d5443a;             /* 涨（红） */
+  --am-down: #0f9d68;           /* 跌（绿） */
+  --am-radius: 14px;
+  --am-shadow: 0 1px 2px rgba(30, 41, 38, 0.04), 0 4px 16px rgba(30, 41, 38, 0.05);
+  --am-shadow-hover: 0 2px 4px rgba(30, 41, 38, 0.06), 0 10px 28px rgba(30, 41, 38, 0.09);
+}
+
+/* ---------- 全局基础 ---------- */
+html {
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI',
+    'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  -webkit-font-smoothing: antialiased;
+  color: var(--am-ink);
+}
+
+body {
+  background-color: var(--am-bg);
+}
+
+::selection {
+  background: var(--am-accent-soft);
+  color: var(--am-accent);
+}
+
+/* 细滚动条 */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-thumb {
+  background: #d8d4cb;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* ---------- 涨跌语义色（A 股：涨红跌绿） ---------- */
+.positive {
+  color: var(--am-up) !important;
+  font-variant-numeric: tabular-nums;
+}
+.negative {
+  color: var(--am-down) !important;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- Element Plus 组件重塑 ---------- */
+
+/* 卡片 */
+.el-card {
+  border-radius: var(--am-radius);
+  border: 1px solid var(--am-line);
+  box-shadow: var(--am-shadow) !important;
+  transition: box-shadow 0.25s ease;
+
+  .el-card__header {
+    border-bottom: 1px solid var(--am-line);
+    padding: 16px 22px;
+    font-weight: 600;
+    font-size: 15px;
+    color: var(--am-ink);
+  }
+
+  .el-card__body {
+    padding: 22px;
+  }
+}
+
+/* 表格 */
+.el-table {
+  --el-table-header-bg-color: #faf9f6;
+  --el-table-header-text-color: #8a948f;
+  --el-table-border-color: var(--am-line);
+  --el-table-row-hover-bg-color: #f7f9f8;
+  font-size: 13.5px;
+
+  th.el-table__cell {
+    font-weight: 600;
+    letter-spacing: 0.02em;
+  }
+
+  .el-table__cell {
+    padding: 11px 0;
+  }
+}
+
+/* 按钮 */
+.el-button {
+  border-radius: 8px;
+  font-weight: 500;
+}
+.el-button--primary {
+  --el-button-hover-bg-color: #0fa37e;
+  --el-button-hover-border-color: #0fa37e;
+  --el-button-active-bg-color: #0b7259;
+  box-shadow: 0 1px 2px rgba(14, 143, 111, 0.25);
+}
+
+/* 标签 */
+.el-tag {
+  border-radius: 6px;
+  font-weight: 500;
+  border: none;
+}
+
+/* 输入框 */
+.el-input__wrapper,
+.el-textarea__inner {
+  border-radius: 8px;
+}
+
+/* 分页 */
+.el-pagination {
+  --el-pagination-button-bg-color: transparent;
+  .el-pager li {
+    border-radius: 6px;
+  }
+}
+
+/* 对话框 */
+.el-dialog {
+  border-radius: var(--am-radius);
+  box-shadow: var(--am-shadow-hover);
+
+  .el-dialog__header {
+    padding: 18px 24px 12px;
+  }
+  .el-dialog__title {
+    font-weight: 600;
+    font-size: 16px;
+  }
+}
+
+/* 下拉与弹层 */
+.el-popper.is-light {
+  border-radius: 10px;
+  border-color: var(--am-line);
+  box-shadow: var(--am-shadow-hover);
+}
+.el-dropdown-menu__item:not(.is-disabled):hover {
+  background-color: var(--am-accent-soft);
+  color: var(--am-accent);
+}
+
+/* 面包屑 */
+.el-breadcrumb__inner,
+.el-breadcrumb__inner a {
+  color: var(--am-ink-2);
+  font-weight: 400;
+}
+.el-breadcrumb__item:last-child .el-breadcrumb__inner {
+  color: var(--am-ink);
+  font-weight: 500;
+}
+
+/* Tabs */
+.el-tabs__item {
+  font-weight: 500;
+}
+
+/* ---------- 通用工具类 ---------- */
+.page-title {
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--am-ink);
+  letter-spacing: -0.01em;
+}
+
+.card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.mono-num {
+  font-variant-numeric: tabular-nums;
+}
