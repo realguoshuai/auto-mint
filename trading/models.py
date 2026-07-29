@@ -30,6 +30,9 @@ class Account(models.Model):
     auto_execute = models.BooleanField(default=False, verbose_name='自动交易')
     max_daily_trades = models.IntegerField(default=0, verbose_name='每日自动交易上限(0=不限)')
     max_positions = models.IntegerField(default=5, verbose_name='最大持仓数')
+    # 组合级风控
+    max_position_pct = models.DecimalField(max_digits=5, decimal_places=2, default=0, verbose_name='单票最大仓位(%)')
+    max_daily_loss_pct = models.DecimalField(max_digits=5, decimal_places=2, default=0, verbose_name='最大日亏损(%)')
     # 资金快照（日终对账写入，进程重启后 mock 券商内存清空时仍可保留）
     cash = models.DecimalField(max_digits=15, decimal_places=2, default=0, verbose_name='资金余额(对账快照)')
     available_cash = models.DecimalField(max_digits=15, decimal_places=2, default=0, verbose_name='可用资金(对账快照)')

@@ -33,9 +33,62 @@ def compute_suggested_quantity(cash, price, risk_pct=0.1):
     return max(LOT_SIZE, affordable) if affordable >= LOT_SIZE else 0
 
 
+def get_stock_tradeability(stock_code):
+    """查询股票是否可交易。返回 (block_buy, block_sell, reason)。
+
+    - 停牌(suspended) / 退市(delisted)：买卖均禁止
+    - ST / *ST：禁止买入（允许卖出离场，避免无法止损）
+    - 不存在 / 查询失败：买卖均禁止
+    """
+    from data.models import Stock
+    try:
+        stock = Stock.objects.filter(code=stock_code).first()
+    except Exception:
+        return True, True, f'查询股票失败({stock_code})'
+    if not stock:
+        return True, True, f'股票不存在({stock_code})'
+    if stock.status in ('suspended', 'delisted'):
+        label = '停牌' if stock.status == 'suspended' else '退市'
+        return True, True, f'{label}（{stock.name}）'
+    name = (stock.name or '').upper()
+    if name.startswith('*ST') or name.startswith('ST'):
+        return True, False, f'ST股票（{stock.name}）'
+    return False, False, ''
+
+
+def check_daily_loss(account, info=None):
+    """账户当日亏损熔断检查（买入闸门前调用）。
+
+    当日亏损以「当前持仓浮动盈亏合计」近似（日内策略未平仓敞口为主）。
+    已实现盈亏的精确计入将在订单生命周期（Trade 落库）后补全。
+
+    :return: (hit: bool, loss_pct: Decimal, floating: Decimal)
+    """
+    if info is None:
+        broker = _broker_of(account)
+        info = broker.get_account_info()
+    positions = info.get('positions', []) or []
+    floating = sum(Decimal(str(p.get('unrealized_pnl', 0) or 0)) for p in positions)
+    equity = Decimal(str(info.get('total_assets', 0) or 0))
+    if equity <= 0:
+        return False, Decimal('0'), floating
+    loss_pct = (-floating / equity * 100) if floating < 0 else Decimal('0')
+    hit = bool(
+        account.max_daily_loss_pct and account.max_daily_loss_pct > 0
+        and floating < 0
+        and (-floating) >= equity * account.max_daily_loss_pct / 100
+    )
+    return hit, loss_pct, floating
+
+
 def assess_order(account, stock_code, direction, price, quantity=None,
                  risk_pct=0.1, max_positions=5):
     """下单前风控评估。
+
+    组合级风控（新增）：
+      - 停牌 / ST / 退市过滤（买卖均查，ST 仅拦买入）
+      - 账户当日亏损触顶熔断（仅拦买入，卖出离场不受影响）
+      - 单票仓位上限%（按账户权益比例，仅拦买入）
 
     :return: (ok: bool, reason: str, qty: int)
     """
@@ -46,11 +99,24 @@ def assess_order(account, stock_code, direction, price, quantity=None,
         return False, '券商未连接（QMT 客户端未启动或未登录）', 0
 
     info = broker.get_account_info()
+
+    # 停牌 / ST / 退市过滤
+    block_buy, block_sell, block_reason = get_stock_tradeability(stock_code)
+    if direction == 'buy' and block_buy:
+        return False, f'该股票不可买入：{block_reason}', 0
+    if direction == 'sell' and block_sell:
+        return False, f'该股票不可卖出：{block_reason}', 0
+
     price = Decimal(str(price))
     positions = info.get('positions', []) or []
     held = any(p.get('stock_code') == stock_code for p in positions)
 
     if direction == 'buy':
+        # 组合级风控：账户当日亏损触顶，停止新开仓（卖出离场不受影响）
+        if account.max_daily_loss_pct and account.max_daily_loss_pct > 0:
+            hit, loss_pct, _f = check_daily_loss(account, info)
+            if hit:
+                return False, f'账户日亏损达{loss_pct:.2f}%（上限{account.max_daily_loss_pct}%），熔断停止买入', 0
         cash = Decimal(str(info.get('cash', 0) or 0))
         suggested = compute_suggested_quantity(cash, price, risk_pct)
         # 持仓上限
@@ -65,6 +131,18 @@ def assess_order(account, stock_code, direction, price, quantity=None,
         need = price * qty * Decimal('1.0003') + Decimal('5')
         if need > cash:
             return False, f'资金不足：约需{need:.2f}元，可用{cash:.2f}元', 0
+        # 组合级风控：单票仓位上限（按账户权益比例）
+        if account.max_position_pct and account.max_position_pct > 0:
+            equity = Decimal(str(info.get('total_assets', 0) or 0))
+            if equity > 0:
+                pos_mv = Decimal('0')
+                for p in positions:
+                    if p.get('stock_code') == stock_code:
+                        pos_mv += Decimal(str(p.get('market_value', 0) or 0))
+                new_mv = pos_mv + price * qty
+                pct = new_mv / equity * 100
+                if pct > account.max_position_pct:
+                    return False, f'单票仓位将达{pct:.1f}% > 上限{account.max_position_pct}%', 0
         return True, 'ok', qty
 
     elif direction == 'sell':

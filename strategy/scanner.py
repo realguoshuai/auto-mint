@@ -19,6 +19,7 @@ from django.utils import timezone
 from .models import Strategy, StrategyStock, Signal
 from .engine import generate_signals
 from data.models import Stock, MinuteBar
+from trading.risk import get_stock_tradeability
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +126,8 @@ def scan_strategy(strategy, trade_date=None, save=True, account=None):
         stock = Stock.objects.filter(code=code).first()
         if not stock:
             continue
+        # 停牌 / ST / 退市过滤：不可交易的标的跳过信号生成
+        bb, bs, _block_reason = get_stock_tradeability(code)
         try:
             signals = generate_signals(strategy.type, df, params)
         except Exception as e:
@@ -135,6 +138,12 @@ def scan_strategy(strategy, trade_date=None, save=True, account=None):
         total += len(signals)
         for sig in signals:
             stype = sig.get('type')
+            if stype == 'buy' and bb:
+                skipped += 1
+                continue
+            if stype == 'sell' and bs:
+                skipped += 1
+                continue
             # 底仓 ticking：无昨日可用持仓的标的，跳过卖信号（避免无意义的待执行卖单）
             if stype == 'sell' and account is not None and held_available.get(code, 0) <= 0:
                 skipped += 1
