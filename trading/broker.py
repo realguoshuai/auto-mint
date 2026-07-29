@@ -60,8 +60,16 @@ class MockBroker:
             'timestamp': timestamp or datetime.now(),
         }
 
-    def place_order(self, stock_code, direction, price, quantity, order_type='limit'):
-        """下单"""
+    def place_order(self, stock_code, direction, price, quantity, order_type='limit', dry_run=False):
+        """下单。
+
+        dry_run=True（演练模式）：只返回模拟成功、不占用资金/持仓、不改动任何内存态，
+        用于接真实券商初期先确认报单参数与风控无误，再切真钱。
+        """
+        if dry_run:
+            logger.info('[DRY-RUN] 模拟下单 %s %s %s股 @ %.2f (账户 %s, 未真正报单)',
+                        direction, stock_code, quantity, float(price), self.account_id)
+            return {'success': True, 'message': '演练：未真正报单', 'order_id': None, 'dry_run': True}
         price = Decimal(str(price)) if not isinstance(price, Decimal) else price
         quantity = int(quantity)
         total_cost = Decimal('0')
@@ -326,7 +334,11 @@ class QmtBroker:
         return {'connected': self._connected, 'reason': self.connection_error}
 
     # ---------- 接口方法 ----------
-    def place_order(self, stock_code, direction, price, quantity, order_type='limit'):
+    def place_order(self, stock_code, direction, price, quantity, order_type='limit', dry_run=False):
+        if dry_run:
+            logger.info('[DRY-RUN] 模拟下单 %s %s %s股 @ %.2f (账户 %s, 未触发实盘QMT报单)',
+                        direction, stock_code, int(quantity), float(price), self.account_id)
+            return {'success': True, 'message': '演练：未真正报单(实盘QMT未调用)', 'order_id': None, 'dry_run': True}
         if not self._connected:
             return self._not_ready()
         price = float(price)
@@ -540,7 +552,11 @@ class EastMoneyBroker:
         """返回连接状态与失败原因，供前端展示具体指引。"""
         return {'connected': self._user is not None, 'reason': self.connection_error}
 
-    def place_order(self, stock_code, direction, price, quantity, order_type='limit'):
+    def place_order(self, stock_code, direction, price, quantity, order_type='limit', dry_run=False):
+        if dry_run:
+            logger.info('[DRY-RUN] 模拟下单 %s %s %s股 @ %.2f (账户 %s, 未触发东方财富报单)',
+                        direction, stock_code, int(quantity), float(price), self.account_id)
+            return {'success': True, 'message': '演练：未真正报单(东方财富未调用)', 'order_id': None, 'dry_run': True}
         if not self._ready():
             return {'success': False, 'message': '东方财富客户端未连接或 easytrader 未安装', 'order_id': None}
         try:

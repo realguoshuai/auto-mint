@@ -180,6 +180,16 @@
                   <el-input-number v-model="orderForm.quantity" :min="100" :step="100" />
                   <span class="hint">（100股整数倍）</span>
                 </el-form-item>
+                <el-form-item label="演练模式">
+                  <el-switch
+                    v-model="dryRun"
+                    active-text="演练"
+                    inactive-text="实盘"
+                    inline-prompt
+                    :title="dryRun ? '演练：只模拟不报单' : '实盘：将真正报单（花真钱）'"
+                  />
+                  <span class="hint">{{ dryRun ? '只模拟，不真正下单' : '将真正向券商报单' }}</span>
+                </el-form-item>
                 <el-form-item label="预估金额">
                   <span class="amount">¥{{ (orderForm.price * orderForm.quantity).toLocaleString() }}</span>
                 </el-form-item>
@@ -247,6 +257,7 @@ const orderForm = reactive({
   price: 0,
   quantity: 100,
 })
+const dryRun = ref(true)   // 手动下单演练模式默认开
 
 const fmtTime = (t) => (t ? String(t).slice(0, 19).replace('T', ' ') : '—')
 
@@ -406,8 +417,13 @@ async function submitOrder(direction) {
       price: orderForm.price,
       quantity: orderForm.quantity,
       order_type: 'limit',
+      dry_run: dryRun.value,
     })
-    ElMessage.success('委托已提交')
+    if (dryRun.value) {
+      ElMessage.warning('演练下单成功（未真实报单）')
+    } else {
+      ElMessage.success('委托已提交')
+    }
     orderForm.code = ''
     orderForm.name = ''
     orderForm.stockId = null

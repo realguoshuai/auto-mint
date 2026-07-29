@@ -11,6 +11,7 @@ from .engine import generate_signals, STRATEGY_REGISTRY
 from .execution import execute_signal
 from data.models import MinuteBar, Stock
 from trading.models import Account, Order
+from trading.utils import resolve_dry_run
 from django.utils import timezone
 
 
@@ -186,7 +187,9 @@ class SignalViewSet(viewsets.ReadOnlyModelViewSet):
     def execute(self, request, pk=None):
         """从信号一键下单（半自动：先风控，再调券商实盘/Mock）。
 
-        请求体：{account_id?, quantity?, price?}
+        请求体：{account_id?, quantity?, price?, dry_run?}
+          - dry_run: 演练模式（默认回退 AUTO_MINT_DRY_RUN，True=不真正报单）。
+            接真实券商初期务必保持演练，确认信号/风控/报单参数无误后再关。
         """
         signal = self.get_object()
 
@@ -204,9 +207,17 @@ class SignalViewSet(viewsets.ReadOnlyModelViewSet):
 
         price = request.data.get('price')
         quantity = request.data.get('quantity')
-        success, payload = execute_signal(signal, account, price=price, quantity=quantity)
+        dry_run = resolve_dry_run(request)
+        success, payload = execute_signal(signal, account, price=price, quantity=quantity, dry_run=dry_run)
         if not success:
             return Response(payload, status=status.HTTP_400_BAD_REQUEST)
+        if payload.get('dry_run'):
+            return Response({
+                'code': 200,
+                'message': f'演练下单成功（未真实报单）：{payload["stock_code"]} {payload["quantity"]}股 @ {payload["price"]}',
+                'dry_run': True,
+                'data': payload,
+            })
         return Response({'code': 200, 'message': '下单成功', 'data': payload})
 
     @action(detail=True, methods=['post'])

@@ -42,6 +42,14 @@
           inline-prompt
           @change="toggleAuto"
         />
+        <el-switch
+          v-model="dryRun"
+          active-text="演练模式"
+          inactive-text="实盘"
+          inline-prompt
+          :title="dryRun ? '演练：手动/自动下单只模拟不报单' : '实盘：下单将真正报单（花真钱）'"
+        />
+        <el-tag v-if="dryRun" type="warning" size="small" effect="plain">DRY-RUN</el-tag>
         <span v-if="lastScan" class="last-scan">最近扫描：{{ lastScan }}</span>
       </div>
       <div class="toolbar-right">
@@ -299,6 +307,7 @@ const autoExec = ref(false)
 const savingAuto = ref(false)
 const autoTrading = ref(false)
 const reconciling = ref(false)
+const dryRun = ref(true)   // 演练模式默认开：手动/自动下单只模拟不报单，接真券商初期更安全
 const autoDialog = reactive({ visible: false, max_daily_trades: 0, max_positions: 5 })
 
 // 止损/止盈/移动止盈相关状态
@@ -438,9 +447,11 @@ async function closePos(row) {
 async function checkExit() {
   checking.value = true
   try {
-    const res = await api.post(`/accounts/${accountId.value}/monitor_exit/`)
+    const res = await api.post(`/accounts/${accountId.value}/monitor_exit/`, { dry_run: dryRun.value })
     const fired = (res.actions || []).filter(a => a.ok)
-    if (fired.length) {
+    if (res.dry_run && fired.length) {
+      ElMessage.warning(`演练：将触发 ${fired.length} 笔离场（未真实卖出）：${fired.map(a => a.stock_code + a.action).join('、')}`)
+    } else if (fired.length) {
       ElMessage.success(`触发 ${fired.length} 笔离场：${fired.map(a => a.stock_code + a.action).join('、')}`)
     } else {
       ElMessage.info('检查完成，无持仓触发止损/止盈')
@@ -490,8 +501,16 @@ async function executeSignal(row) {
       { inputValue: 100, inputPattern: /^[1-9]\d*$/, inputErrorMessage: '请输入正整数' }
     )
     const qty = parseInt(value, 10)
-    const res = await api.post(`/signals/${row.id}/execute/`, { account_id: accounts.value.find(a => a.id === accountId.value)?.account_id, quantity: qty })
-    ElMessage.success(`下单成功：${res.data.stock_code} ${res.data.direction === 'buy' ? '买' : '卖'} ${res.data.quantity}股`)
+    const res = await api.post(`/signals/${row.id}/execute/`, {
+      account_id: accounts.value.find(a => a.id === accountId.value)?.account_id,
+      quantity: qty,
+      dry_run: dryRun.value,
+    })
+    if (res.dry_run) {
+      ElMessage.warning(`演练下单（未真实报单）：${res.data.stock_code} ${res.data.direction === 'buy' ? '买' : '卖'} ${res.data.quantity}股`)
+    } else {
+      ElMessage.success(`下单成功：${res.data.stock_code} ${res.data.direction === 'buy' ? '买' : '卖'} ${res.data.quantity}股`)
+    }
     await Promise.all([loadSignals(), loadSummary()])
   } catch (e) {
     if (e !== 'cancel') {
@@ -565,10 +584,15 @@ async function runAutoTrade() {
   if (!accountId.value) return
   autoTrading.value = true
   try {
-    const res = await api.post(`/accounts/${accountId.value}/auto_trade/`)
+    const res = await api.post(`/accounts/${accountId.value}/auto_trade/`, { dry_run: dryRun.value })
     const exec = res.executed || 0
-    if (exec > 0) ElMessage.success(`自动执行 ${exec} 笔买入`)
-    else ElMessage.info('无待执行买入信号，或已达每日上限')
+    if (res.dry_run) {
+      ElMessage.warning(`演练：扫描并处理了信号，未真实报单（实际执行 ${exec} 笔）`)
+    } else if (exec > 0) {
+      ElMessage.success(`自动执行 ${exec} 笔买入`)
+    } else {
+      ElMessage.info('无待执行买入信号，或已达每日上限')
+    }
     await Promise.all([loadSignals(), loadSummary()])
   } catch (e) {
     ElMessage.error(e?.response?.data?.message || '自动执行失败')

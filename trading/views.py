@@ -13,6 +13,7 @@ from .exits import monitor_account, close_position
 from .reconcile import reconcile_account
 from .order_sync import sync_order_status
 from .risk import is_near_market_close
+from .utils import resolve_dry_run
 from data.models import Stock
 from strategy.models import Signal
 from strategy.scanner import scan_all
@@ -71,16 +72,22 @@ class AccountViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post'])
     def monitor_exit(self, request, pk=None):
-        """检查该账户持仓是否触发止损/止盈并自动平仓。在后端进程内执行（共享 mock 内存态）。"""
+        """检查该账户持仓是否触发止损/止盈并自动平仓。在后端进程内执行（共享 mock 内存态）。
+
+        请求体：{dry_run?} —— 演练模式只评估不真卖（默认回退 AUTO_MINT_DRY_RUN）。
+        """
         account = self.get_object()
         try:
-            actions = monitor_account(account, dry_run=False)
+            dry_run = resolve_dry_run(request)
+            actions = monitor_account(account, dry_run=dry_run)
         except Exception as e:
             return Response({'code': 400, 'message': f'监控失败：{e}'}, status=status.HTTP_400_BAD_REQUEST)
         triggered = [a for a in actions if a.get('ok')]
+        prefix = '演练：' if dry_run else ''
         return Response({
             'code': 200,
-            'message': f'检查完成，触发 {len(triggered)} 笔离场',
+            'message': f'{prefix}检查完成，触发 {len(triggered)} 笔离场',
+            'dry_run': dry_run,
             'actions': actions,
         })
 
@@ -118,6 +125,7 @@ class AccountViewSet(viewsets.ModelViewSet):
         done = Order.objects.filter(account=account, created_at__date=today).count()
         results = []
         executed = 0
+        dry_run = resolve_dry_run(request)
         sig_filter = {'status': 'pending'}
         if side == 'buy':
             sig_filter['signal_type'] = 'buy'
@@ -132,16 +140,21 @@ class AccountViewSet(viewsets.ModelViewSet):
             if limit and done + executed >= limit:
                 results.append({'stock_code': sig.stock.code, 'status': 'skipped', 'message': '已达每日上限'})
                 continue
-            success, payload = execute_signal(sig, account)
+            success, payload = execute_signal(sig, account, dry_run=dry_run)
             if success:
-                executed += 1
-                results.append({'stock_code': payload['stock_code'], 'status': 'executed', 'detail': payload})
+                if payload.get('dry_run'):
+                    results.append({'stock_code': payload['stock_code'], 'status': 'dry_run',
+                                    'message': '演练：未真实报单', 'detail': payload})
+                else:
+                    executed += 1
+                    results.append({'stock_code': payload['stock_code'], 'status': 'executed', 'detail': payload})
             else:
                 results.append({'stock_code': sig.stock.code, 'status': 'skipped', 'message': payload.get('message')})
         # 订单全生命周期：把券商侧成交 / 状态回写本地 Order 与 Trade
-        sync = sync_order_status(account)
-        return Response({'code': 200, 'message': f'自动执行 {executed} 笔', 'executed': executed,
-                         'results': results, 'order_sync': sync})
+        sync = sync_order_status(account) if not dry_run else None
+        prefix = '演练：' if dry_run else ''
+        return Response({'code': 200, 'message': f'{prefix}自动执行 {executed} 笔（其余为演练/跳过）', 'executed': executed,
+                         'dry_run': dry_run, 'results': results, 'order_sync': sync})
 
     @action(detail=True, methods=['post'])
     def reconcile(self, request, pk=None):
@@ -193,14 +206,17 @@ class OrderViewSet(viewsets.ModelViewSet):
     filterset_fields = ['account', 'stock', 'direction', 'status']
     ordering_fields = ['created_at', 'updated_at']
 
-    def perform_create(self, serializer):
-        """通过券商接口下单"""
+    def create(self, request, *args, **kwargs):
+        """手动下单：先经券商接口，演练模式(dry_run)只模拟不下单、不落库。"""
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
         account = serializer.validated_data.get('account')
         stock = serializer.validated_data.get('stock')
         direction = serializer.validated_data.get('direction', 'buy')
         price = serializer.validated_data.get('price', 0)
         quantity = serializer.validated_data.get('quantity', 0)
         order_type = serializer.validated_data.get('order_type', 'limit')
+        dry_run = resolve_dry_run(request)
 
         broker = get_broker(account.account_id, initial_cash=100000)
         result = broker.place_order(
@@ -209,13 +225,31 @@ class OrderViewSet(viewsets.ModelViewSet):
             price=price,
             quantity=quantity,
             order_type=order_type,
+            dry_run=dry_run,
         )
 
         if not result.get('success'):
-            raise serializers.ValidationError(result.get('message', '下单失败'))
+            return Response({'code': 400, 'message': result.get('message', '下单失败')},
+                            status=status.HTTP_400_BAD_REQUEST)
+
+        # 演练模式：不落库、不真正报单，只回显模拟结果
+        if result.get('dry_run'):
+            return Response({
+                'code': 200,
+                'message': f'演练下单成功（未真实报单）：{stock.code} {direction} {quantity}股 @ {price}',
+                'dry_run': True,
+                'data': {
+                    'stock_code': stock.code,
+                    'direction': direction,
+                    'price': float(price),
+                    'quantity': quantity,
+                    'order_type': order_type,
+                },
+            })
 
         order_id = result.get('order_id') or f"MOCK_{datetime.now().strftime('%Y%m%d%H%M%S')}_{stock.code}"
-        serializer.save(order_id=order_id, status='submitted')
+        order = serializer.save(order_id=order_id, status='submitted')
+        return Response(OrderSerializer(order).data, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=['post'])
     def cancel(self, request, pk=None):
