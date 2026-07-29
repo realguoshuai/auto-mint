@@ -37,12 +37,13 @@
 
 **办法 A（推荐，环境变量）：** 把客户端自带的包目录加入 `PYTHONPATH`
 ```
-# 客户端安装目录下的 Python 包路径，示例：
-C:\国金QMT\bin.x64\Lib\site-packages
+# 客户端安装目录下的 Python 包路径（含 xt_trader 的目录），示例（新版客户端）：
+D:\平安证券QMT\bin.x64
+# 旧版客户端路径可能是 D:\平安证券QMT\bin.x64\Lib\site-packages，以你实际目录为准
 ```
 在「系统环境变量 → PYTHONPATH」追加上述路径，或在启动后端前执行：
 ```bat
-set PYTHONPATH=C:\国金QMT\bin.x64\Lib\site-packages;%PYTHONPATH%
+set PYTHONPATH=D:\平安证券QMT\bin.x64;%PYTHONPATH%
 ```
 
 **办法 B：** 将 `xt_trader` 目录直接复制到项目的 `venv\Lib\site-packages` 下。
@@ -53,7 +54,7 @@ set PYTHONPATH=C:\国金QMT\bin.x64\Lib\site-packages;%PYTHONPATH%
 
 在 `backend/settings.py` 已新增：
 ```python
-QMT_MINI_PATH = os.environ.get('QMT_MINI_PATH', r'D:\国金QMT\userdata_mini')
+QMT_MINI_PATH = os.environ.get('QMT_MINI_PATH', r'D:\平安证券QMT\userdata_mini')
 QMT_SESSION_ID = int(os.environ.get('QMT_SESSION_ID', '111'))
 ```
 把 `QMT_MINI_PATH` 指向你客户端真实的 `userdata_mini` 目录（在环境变量里设最干净），例如：
@@ -99,7 +100,7 @@ python manage.py runserver
 1. 安装平安 QMT 客户端（假设装在 `D:\平安证券QMT`），登录时勾选**「极简模式」（miniQMT）**。
 2. 把客户端 Python 包加入 PYTHONPATH：
    ```bat
-   set PYTHONPATH=D:\平安证券QMT\bin.x64\Lib\site-packages;%PYTHONPATH%
+   set PYTHONPATH=D:\平安证券QMT\bin.x64;%PYTHONPATH%
    ```
 3. 设置 QMT 数据目录环境变量：
    ```bat
