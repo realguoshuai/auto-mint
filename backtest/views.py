@@ -94,6 +94,14 @@ class BacktestViewSet(viewsets.ModelViewSet):
                 risk_config = (params or {}).get('risk', {}) or {}
             except Exception:
                 risk_config = {}
+            # 费率配置：印花税率/过户费率从策略参数 fees 键读取，缺省为现行 A股标准
+            fees = {}
+            try:
+                fees = (params or {}).get('fees', {}) or {}
+            except Exception:
+                fees = {}
+            stamp_duty_rate = float(fees.get('stamp_duty_rate', 0.0005))
+            transfer_fee_rate = float(fees.get('transfer_fee_rate', 0.0001))
 
             # 执行回测
             result = run_backtest(
@@ -104,6 +112,8 @@ class BacktestViewSet(viewsets.ModelViewSet):
                 commission_rate=float(backtest.commission_rate),
                 slippage_rate=float(backtest.slippage_rate),
                 risk_config=risk_config or None,
+                stamp_duty_rate=stamp_duty_rate,
+                transfer_fee_rate=transfer_fee_rate,
             )
 
             if result is None:

@@ -14,12 +14,15 @@ class BacktestEngine:
     """回测引擎（成交逻辑与实盘组合级风控对齐）"""
 
     def __init__(self, strategy_type, params=None, initial_capital=100000,
-                 commission_rate=0.0003, slippage_rate=0.001, risk_config=None):
+                 commission_rate=0.0003, slippage_rate=0.001, risk_config=None,
+                 stamp_duty_rate=0.0005, transfer_fee_rate=0.0001):
         self.strategy = get_strategy(strategy_type, params)
         self.initial_capital = initial_capital
         self.capital = initial_capital
         self.commission_rate = commission_rate
         self.slippage_rate = slippage_rate
+        self.stamp_duty_rate = stamp_duty_rate  # 印花税（仅卖出）：A股现行 0.05%
+        self.transfer_fee_rate = transfer_fee_rate  # 过户费（双边）：沪深 0.01%
         # 组合级风控（对齐实盘 Account 约束；默认仅启用硬规则，软约束由调用方按需开启）
         rc = risk_config or {}
         self.max_positions = rc.get('max_positions', 20)
@@ -33,6 +36,7 @@ class BacktestEngine:
         self.equity_curve = []
         self.total_commission = Decimal(0)
         self.total_stamp_duty = Decimal(0)
+        self.total_transfer = Decimal(0)
         self._last_date = None
         self.day_start_equity = initial_capital
 
@@ -50,6 +54,7 @@ class BacktestEngine:
         self.equity_curve = []
         self.total_commission = Decimal(0)
         self.total_stamp_duty = Decimal(0)
+        self.total_transfer = Decimal(0)
         self._last_date = None
         self.day_start_equity = self.initial_capital
 
@@ -152,15 +157,17 @@ class BacktestEngine:
 
         amount = quantity * price
         commission = max(amount * self.commission_rate, 5)
-        total_cost = amount + commission
+        transfer_fee = amount * self.transfer_fee_rate
+        total_cost = amount + commission + transfer_fee
 
         if total_cost > self.cash:
-            quantity = int((self.cash - commission) / price / 100) * 100
+            quantity = int((self.cash - commission - transfer_fee) / price / 100) * 100
             if quantity < 100:
                 return
             amount = quantity * price
             commission = max(amount * self.commission_rate, 5)
-            total_cost = amount + commission
+            transfer_fee = amount * self.transfer_fee_rate
+            total_cost = amount + commission + transfer_fee
 
         # 单票仓位上限%（组合约束）
         if self.max_position_pct < 100:
@@ -193,10 +200,12 @@ class BacktestEngine:
             'quantity': quantity,
             'amount': amount,
             'commission': commission,
+            'transfer_fee': transfer_fee,
             'profit_loss': 0,
         })
 
         self.total_commission += Decimal(str(commission))
+        self.total_transfer += Decimal(str(transfer_fee))
 
     def _sell(self, signal, price, row):
         """卖出（对齐实盘 T+1 与停牌过滤）"""
@@ -226,8 +235,9 @@ class BacktestEngine:
 
         amount = quantity * price
         commission = max(amount * self.commission_rate, 5)
-        stamp_duty = amount * 0.001
-        total_cost = commission + stamp_duty
+        stamp_duty = amount * self.stamp_duty_rate
+        transfer_fee = amount * self.transfer_fee_rate
+        total_cost = commission + stamp_duty + transfer_fee
 
         cost_basis = quantity * pos['avg_cost']
         profit_loss = amount - total_cost - cost_basis
@@ -249,12 +259,14 @@ class BacktestEngine:
             'amount': amount,
             'commission': commission,
             'stamp_duty': stamp_duty,
+            'transfer_fee': transfer_fee,
             'profit_loss': profit_loss,
             'profit_loss_pct': profit_loss_pct,
         })
 
         self.total_commission += Decimal(str(commission))
         self.total_stamp_duty += Decimal(str(stamp_duty))
+        self.total_transfer += Decimal(str(transfer_fee))
 
     def _equity(self):
         """当前总权益 = 现金 + 持仓市值。"""
@@ -383,8 +395,9 @@ class MultiStockBacktest:
 
 
 def run_backtest(strategy_type, df, params=None, initial_capital=100000,
-                 commission_rate=0.0003, slippage_rate=0.001, risk_config=None):
-    """便捷方法：运行回测（risk_config 传组合级风控参数以对齐实盘）"""
+                 commission_rate=0.0003, slippage_rate=0.001, risk_config=None,
+                 stamp_duty_rate=0.0005, transfer_fee_rate=0.0001):
+    """便捷方法：运行回测（risk_config 传组合级风控；stamp_duty_rate/transfer_fee_rate 为费率参数）"""
     engine = BacktestEngine(
         strategy_type=strategy_type,
         params=params,
@@ -392,5 +405,7 @@ def run_backtest(strategy_type, df, params=None, initial_capital=100000,
         commission_rate=commission_rate,
         slippage_rate=slippage_rate,
         risk_config=risk_config,
+        stamp_duty_rate=stamp_duty_rate,
+        transfer_fee_rate=transfer_fee_rate,
     )
     return engine.run(df)
