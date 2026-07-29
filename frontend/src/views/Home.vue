@@ -19,6 +19,23 @@
         <el-button type="primary" :loading="scanning" @click="runScan">
           <el-icon><Refresh /></el-icon> 扫描信号
         </el-button>
+        <el-divider direction="vertical" />
+        <el-switch
+          v-model="autoExec"
+          active-text="自动交易"
+          inline-prompt
+          :loading="savingAuto"
+          @change="toggleAutoExec"
+        />
+        <el-button size="small" @click="openAutoDialog">
+          <el-icon><Setting /></el-icon> 设置
+        </el-button>
+        <el-button size="small" type="success" :loading="autoTrading" @click="runAutoTrade">
+          <el-icon><VideoPlay /></el-icon> 自动执行
+        </el-button>
+        <el-button size="small" :loading="reconciling" @click="runReconcile">
+          <el-icon><DataLine /></el-icon> 日终对账
+        </el-button>
         <el-switch
           v-model="autoRefresh"
           active-text="自动刷新"
@@ -232,6 +249,30 @@
         <el-button type="primary" @click="saveDefault">保存默认</el-button>
       </template>
     </el-dialog>
+
+    <!-- 自动交易设置 -->
+    <el-dialog v-model="autoDialog.visible" title="自动交易设置" width="360px">
+      <el-alert
+        type="info"
+        :closable="false"
+        show-icon
+        title="半自动：扫描出待执行买入信号后自动下单，风控闸门仍生效；卖出由止损/止盈/移动止盈处理。"
+        style="margin-bottom: 14px"
+      />
+      <div class="dlg-row">
+        <span class="dlg-label">每日自动上限</span>
+        <el-input-number v-model="autoDialog.max_daily_trades" :min="0" :max="50" :step="1" controls-position="right" />
+      </div>
+      <div class="dlg-tip">0 = 不限制；达到上限后当日自动买入停止（手动执行不受影响）。</div>
+      <div class="dlg-row" style="margin-top: 14px">
+        <span class="dlg-label">最大持仓数</span>
+        <el-input-number v-model="autoDialog.max_positions" :min="1" :max="20" :step="1" controls-position="right" />
+      </div>
+      <template #footer>
+        <el-button @click="autoDialog.visible = false">取消</el-button>
+        <el-button type="primary" @click="saveAuto">保存</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -252,6 +293,13 @@ const loadingSummary = ref(false)
 const autoRefresh = ref(false)
 const lastScan = ref('')
 let timer = null
+
+// 自动交易 + 日终对账状态
+const autoExec = ref(false)
+const savingAuto = ref(false)
+const autoTrading = ref(false)
+const reconciling = ref(false)
+const autoDialog = reactive({ visible: false, max_daily_trades: 0, max_positions: 5 })
 
 // 止损/止盈/移动止盈相关状态
 const exitRules = ref({})            // { stock_code: { sl, tp, trail, trail_act, enabled } }
@@ -463,7 +511,89 @@ async function ignoreSignal(row) {
   }
 }
 
+const currentAccount = computed(() => accounts.value.find(a => a.id === accountId.value) || null)
+
+function syncAutoFromAccount() {
+  const a = currentAccount.value
+  if (a) autoExec.value = !!a.auto_execute
+}
+
+async function refreshAccountInList() {
+  if (!accountId.value) return
+  const res = await api.get(`/accounts/${accountId.value}/`)
+  const idx = accounts.value.findIndex(a => a.id === accountId.value)
+  if (idx >= 0) accounts.value[idx] = res
+}
+
+async function toggleAutoExec(val) {
+  if (!accountId.value) return
+  savingAuto.value = true
+  try {
+    await api.patch(`/accounts/${accountId.value}/`, { auto_execute: val })
+    ElMessage.success(val ? '已开启自动交易' : '已关闭自动交易')
+    await refreshAccountInList()
+  } catch (e) {
+    ElMessage.error('设置失败')
+    autoExec.value = !val
+  } finally {
+    savingAuto.value = false
+  }
+}
+
+function openAutoDialog() {
+  const a = currentAccount.value || {}
+  autoDialog.visible = true
+  autoDialog.max_daily_trades = a.max_daily_trades ?? 0
+  autoDialog.max_positions = a.max_positions ?? 5
+}
+
+async function saveAuto() {
+  try {
+    await api.patch(`/accounts/${accountId.value}/`, {
+      max_daily_trades: autoDialog.max_daily_trades,
+      max_positions: autoDialog.max_positions,
+    })
+    autoDialog.visible = false
+    ElMessage.success('已保存自动交易设置')
+    await refreshAccountInList()
+  } catch (e) {
+    ElMessage.error('保存失败')
+  }
+}
+
+async function runAutoTrade() {
+  if (!accountId.value) return
+  autoTrading.value = true
+  try {
+    const res = await api.post(`/accounts/${accountId.value}/auto_trade/`)
+    const exec = res.executed || 0
+    if (exec > 0) ElMessage.success(`自动执行 ${exec} 笔买入`)
+    else ElMessage.info('无待执行买入信号，或已达每日上限')
+    await Promise.all([loadSignals(), loadSummary()])
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.message || '自动执行失败')
+  } finally {
+    autoTrading.value = false
+  }
+}
+
+async function runReconcile() {
+  if (!accountId.value) return
+  reconciling.value = true
+  try {
+    const res = await api.post(`/accounts/${accountId.value}/reconcile/`)
+    const d = res.data || {}
+    ElMessage.success(`日终对账完成：持仓${d.positions_upserted} 清仓${d.positions_closed} 总资产¥${fmt(d.total_assets)}`)
+    await loadSummary()
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.message || '对账失败')
+  } finally {
+    reconciling.value = false
+  }
+}
+
 function onAccountChange() {
+  syncAutoFromAccount()
   loadSummary()
 }
 

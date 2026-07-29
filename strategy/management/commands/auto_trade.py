@@ -83,4 +83,6 @@ class Command(BaseCommand):
                     f'{verb} {payload["stock_code"]} {payload["quantity"]}股 @ {payload["price"]} ({account.name})'))
             else:
                 self.stdout.write(f'跳过 {sig.stock.code}: {payload.get("message")}')
-        self.stdout.write(f'>> {account.name} 本轮自动执行 {executed} 笔')
+        from trading.order_sync import sync_order_status
+        sync = sync_order_status(account)
+        self.stdout.write(f'>> {account.name} 本轮自动执行 {executed} 笔，订单同步 {sync}')

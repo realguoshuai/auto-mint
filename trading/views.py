@@ -11,6 +11,7 @@ from .serializers import (
 from .broker import get_broker, reset_broker
 from .exits import monitor_account, close_position
 from .reconcile import reconcile_account
+from .order_sync import sync_order_status
 from .risk import is_near_market_close
 from data.models import Stock
 from strategy.models import Signal
@@ -137,7 +138,10 @@ class AccountViewSet(viewsets.ModelViewSet):
                 results.append({'stock_code': payload['stock_code'], 'status': 'executed', 'detail': payload})
             else:
                 results.append({'stock_code': sig.stock.code, 'status': 'skipped', 'message': payload.get('message')})
-        return Response({'code': 200, 'message': f'自动执行 {executed} 笔', 'executed': executed, 'results': results})
+        # 订单全生命周期：把券商侧成交 / 状态回写本地 Order 与 Trade
+        sync = sync_order_status(account)
+        return Response({'code': 200, 'message': f'自动执行 {executed} 笔', 'executed': executed,
+                         'results': results, 'order_sync': sync})
 
     @action(detail=True, methods=['post'])
     def reconcile(self, request, pk=None):
