@@ -10,7 +10,12 @@ from .serializers import (
 )
 from .broker import get_broker, reset_broker
 from .exits import monitor_account, close_position
+from .reconcile import reconcile_account
 from data.models import Stock
+from strategy.models import Signal
+from strategy.scanner import scan_all
+from strategy.execution import execute_signal
+from django.utils import timezone as dj_timezone
 import logging
 
 logger = logging.getLogger(__name__)
@@ -88,6 +93,41 @@ class AccountViewSet(viewsets.ModelViewSet):
         if not ok:
             return Response({'code': 400, 'message': msg}, status=status.HTTP_400_BAD_REQUEST)
         return Response({'code': 200, 'message': f'已平仓：{msg}', 'order_id': order_id})
+
+    @action(detail=True, methods=['post'])
+    def auto_trade(self, request, pk=None):
+        """半自动：扫描待执行信号并自动买入（受 auto_execute / 每日上限 / 风控闸门约束）。"""
+        account = self.get_object()
+        if not account.auto_execute:
+            return Response({'code': 400, 'message': '该账户未开启自动交易，请先在账户设置中打开「自动交易」'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        today = dj_timezone.localdate()
+        scan_all(trade_date=today, save=True)
+        limit = account.max_daily_trades
+        done = Order.objects.filter(account=account, created_at__date=today).count()
+        results = []
+        executed = 0
+        for sig in Signal.objects.filter(status='pending', signal_type='buy').select_related('stock'):
+            if limit and done + executed >= limit:
+                results.append({'stock_code': sig.stock.code, 'status': 'skipped', 'message': '已达每日上限'})
+                continue
+            success, payload = execute_signal(sig, account)
+            if success:
+                executed += 1
+                results.append({'stock_code': payload['stock_code'], 'status': 'executed', 'detail': payload})
+            else:
+                results.append({'stock_code': sig.stock.code, 'status': 'skipped', 'message': payload.get('message')})
+        return Response({'code': 200, 'message': f'自动执行 {executed} 笔', 'executed': executed, 'results': results})
+
+    @action(detail=True, methods=['post'])
+    def reconcile(self, request, pk=None):
+        """日终对账：将券商实时持仓/资金同步回数据库（Position / DailyPnL / 资金快照）。"""
+        account = self.get_object()
+        try:
+            report = reconcile_account(account)
+            return Response({'code': 200, 'message': '对账完成', 'data': report})
+        except Exception as e:
+            return Response({'code': 400, 'message': f'对账失败：{e}'}, status=status.HTTP_400_BAD_REQUEST)
 
     @action(detail=True, methods=['get'])
     def summary(self, request, pk=None):

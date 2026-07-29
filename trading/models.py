@@ -26,6 +26,13 @@ class Account(models.Model):
     # 账户级默认移动止盈（百分比）；未配置个股规则时生效。trailing_stop_pct 为从高点回撤比例，trailing_activation_pct 为激活所需盈利比例
     default_trailing_stop_pct = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True, verbose_name='默认移动止盈回撤(%)')
     default_trailing_activation_pct = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True, verbose_name='默认移动止盈激活(%)')
+    # 半自动交易开关：开启后由 auto_trade 扫描待执行买入信号并自动下单（风控闸门仍生效）
+    auto_execute = models.BooleanField(default=False, verbose_name='自动交易')
+    max_daily_trades = models.IntegerField(default=0, verbose_name='每日自动交易上限(0=不限)')
+    max_positions = models.IntegerField(default=5, verbose_name='最大持仓数')
+    # 资金快照（日终对账写入，进程重启后 mock 券商内存清空时仍可保留）
+    cash = models.DecimalField(max_digits=15, decimal_places=2, default=0, verbose_name='资金余额(对账快照)')
+    available_cash = models.DecimalField(max_digits=15, decimal_places=2, default=0, verbose_name='可用资金(对账快照)')
     is_active = models.BooleanField(default=True, verbose_name='是否启用')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

@@ -8,10 +8,10 @@ from django.utils import timezone
 from .models import Strategy, StrategyStock, Signal
 from .serializers import StrategySerializer, StrategyStockSerializer, SignalSerializer
 from .engine import generate_signals, STRATEGY_REGISTRY
+from .execution import execute_signal
 from data.models import MinuteBar, Stock
 from trading.models import Account, Order
-from trading.risk import assess_order
-from trading.broker import get_broker
+from django.utils import timezone
 
 
 class StrategyViewSet(viewsets.ModelViewSet):
@@ -189,10 +189,6 @@ class SignalViewSet(viewsets.ReadOnlyModelViewSet):
         请求体：{account_id?, quantity?, price?}
         """
         signal = self.get_object()
-        if signal.status == 'executed':
-            return Response({'code': 400, 'message': '该信号已执行'}, status=status.HTTP_400_BAD_REQUEST)
-        if signal.signal_type not in ('buy', 'sell'):
-            return Response({'code': 400, 'message': '该信号类型不可下单'}, status=status.HTTP_400_BAD_REQUEST)
 
         # 选定执行账户：优先参数，否则首个启用账户，再退化 mock_001
         account_id = request.data.get('account_id')
@@ -206,61 +202,12 @@ class SignalViewSet(viewsets.ReadOnlyModelViewSet):
             return Response({'code': 400, 'message': '无可用交易账户，请先在账户中心添加'},
                             status=status.HTTP_400_BAD_REQUEST)
 
-        stock_code = signal.stock.code
-        direction = signal.signal_type
-        price = request.data.get('price') or float(signal.price)
+        price = request.data.get('price')
         quantity = request.data.get('quantity')
-
-        # 风控校验
-        ok, reason, qty = assess_order(account, stock_code, direction, price, quantity)
-        if not ok:
-            return Response({'code': 400, 'message': f'风控未通过：{reason}'},
-                            status=status.HTTP_400_BAD_REQUEST)
-
-        # 下单
-        broker = get_broker(account_id=account.account_id, broker_type=account.broker)
-        result = broker.place_order(stock_code, direction, float(price), qty)
-        if not result.get('success'):
-            return Response({'code': 400, 'message': f'下单失败：{result.get("message", "未知错误")}'},
-                            status=status.HTTP_400_BAD_REQUEST)
-
-        # 落库委托记录
-        order_data = result.get('order', {})
-        order = Order.objects.create(
-            account=account,
-            stock=signal.stock,
-            strategy=signal.strategy,
-            order_id=str(result.get('order_id') or order_data.get('order_id')),
-            order_type='limit',
-            direction=direction,
-            price=price,
-            quantity=qty,
-            status='submitted',
-        )
-
-        # 标记信号已执行
-        signal.status = 'executed'
-        signal.is_executed = True
-        signal.executed_at = timezone.now()
-        signal.account = account
-        signal.order_id = order.order_id
-        signal.executed_price = price
-        signal.executed_quantity = qty
-        signal.save()
-
-        return Response({
-            'code': 200,
-            'message': '下单成功',
-            'data': {
-                'order_id': order.order_id,
-                'stock_code': stock_code,
-                'direction': direction,
-                'price': float(price),
-                'quantity': qty,
-                'account': account.name,
-                'signal_id': signal.id,
-            },
-        })
+        success, payload = execute_signal(signal, account, price=price, quantity=quantity)
+        if not success:
+            return Response(payload, status=status.HTTP_400_BAD_REQUEST)
+        return Response({'code': 200, 'message': '下单成功', 'data': payload})
 
     @action(detail=True, methods=['post'])
     def ignore(self, request, pk=None):
