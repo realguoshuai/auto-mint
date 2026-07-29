@@ -1,6 +1,6 @@
 # Auto-Mint
 
-A 股日内量化交易系统：策略信号 → 一键下单 → 持仓管理。支持**模拟账户**与**券商实盘**（迅投 miniQMT / 东方财富）。
+A 股日内量化交易系统：策略信号 → 一键下单 → 持仓管理。支持**模拟账户**与**券商实盘**（迅投 miniQMT，含平安证券等；东方财富 easytrader）。
 
 ## 技术栈
 - 后端：Django 4.2 + Django REST Framework + Token 认证
@@ -35,10 +35,11 @@ npm run dev
 
 ### 自动交易
 开启账户 `auto_execute` 后，可扫描待执行信号并自动下单：
-- 管理命令：`python manage.py auto_trade --account <id> [--loop --interval 60] [--side buy|sell|both]`
+- 管理命令：`python manage.py auto_trade --account <id> [--loop --interval 60] [--side buy|sell|both] [--dry-run]`
 - API：`POST /api/accounts/<id>/auto_trade/`
 - 受 `auto_execute` / `max_daily_trades` / 风控闸门约束；交易日 15:00 前 5 分钟停止新开仓
 - 下单与风控离场（止损 / 止盈 / 移动止盈）共用 `strategy/execution.py::execute_signal`
+- **演练模式（DRY-RUN）**：接真券商前默认只跑风控并通知、不真正报单。命令加 `--dry-run`、前端「演练模式」开关均可控制；详见下节。
 
 ### 组合级风控（`trading/risk.py`）
 - 停牌 / 退市：买卖均禁；ST / `*ST`：仅禁买入（持仓可正常离场）
@@ -55,10 +56,21 @@ npm run dev
 - 管理命令：`python manage.py reconcile [--account <id> | --all]`
 - 券商持仓 → `Position`、资金 → 账户快照、`DailyPnL` 回写
 
+### 实盘安全网：DRY_RUN 演练模式
+接真券商前，系统默认处于**演练模式**：所有报单 / 卖出只跑风控并推送通知，**不真正向券商报单、不落库、不消耗信号**。这是接真钱前最重要的安全网。
+
+- **默认即演练**：`backend/settings.py` 中 `AUTO_MINT_DRY_RUN` 默认 `True`；前端「演练模式」开关（顶部工具栏 / 手动下单面板）默认也开。
+- **手动演练**：信号「执行」、账户「自动执行」、「监控离场」、手动下单——均带演练开关，演练时返回「未真实报单」提示，且不落库。
+- **守护进程演练**：`run_daemon` 默认按 settings 走演练；可加 `--dry-run` 强制演练、`--no-reconcile` 关对账。
+- **一键平安演练**：`scripts/run_pingan_dryrun.bat <平安资金账号>`，强制 `--dry-run` 常驻跑完整流程（信号扫描 → 风控预演 → 自动执行 / 离场演练 → 通知）。
+- **切真钱**：确认演练无误后，设 `AUTO_MINT_DRY_RUN=0` 并关闭前端「演练模式」开关，再启动守护进程 / `auto_trade`。
+- 平安证券等 QMT 券商接入与演练细节，见 `docs/qmt-setup.md` 第 7 节。
+
 ## 管理命令一览
 | 命令 | 作用 |
 |---|---|
-| `auto_trade` | 扫描信号并自动下单（支持 `--loop` 守护） |
+| `auto_trade` | 扫描信号并自动下单（支持 `--loop` 守护、`--dry-run` 演练） |
+| `run_daemon` | 无人值守守护进程：自动交易 + 风控离场 + 日终对账 一体化常驻循环（支持 `--dry-run` / `--account` / `--side` / `--trade-interval` / `--monitor-interval` / `--no-reconcile`） |
 | `sync_orders` | 回查券商成交，更新 `Order` 状态机与 `Trade` |
 | `reconcile` | 日终对账，券商持仓 / 资金回写数据库 |
 
