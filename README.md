@@ -27,6 +27,41 @@ npm run dev
 - **策略**：均线 / RSI / MACD / 布林 / 动量 / 均值回归
 - **回测**、**账户中心**（模拟 + 实盘券商接入）
 
+### 交易模型（A 股 T+1）
+采用**底仓 ticking 模型**：
+- 当日买入的股票 `T+1` 锁定（可用持仓为 0，风控自动拦截当日卖出）
+- 卖出只作用于**昨日可用持仓**，今日新开仓不进入当日可卖
+- 实盘信号与回测共用同一套 `strategy/engine.py` 信号生成器，保证「回测即实盘」
+
+### 自动交易
+开启账户 `auto_execute` 后，可扫描待执行信号并自动下单：
+- 管理命令：`python manage.py auto_trade --account <id> [--loop --interval 60] [--side buy|sell|both]`
+- API：`POST /api/accounts/<id>/auto_trade/`
+- 受 `auto_execute` / `max_daily_trades` / 风控闸门约束；交易日 15:00 前 5 分钟停止新开仓
+- 下单与风控离场（止损 / 止盈 / 移动止盈）共用 `strategy/execution.py::execute_signal`
+
+### 组合级风控（`trading/risk.py`）
+- 停牌 / 退市：买卖均禁；ST / `*ST`：仅禁买入（持仓可正常离场）
+- 账户日亏损熔断：`max_daily_loss_pct` 触顶自动停止买入
+- 单票仓位上限：`max_position_pct` 按账户权益比例校验
+
+### 订单全生命周期（`trading/order_sync.py`）
+- `Order` 状态机：`submitted → partial_filled → filled / cancelled`
+- 成交落库 `Trade`（按 `order_id` 关联 `Order`）
+- 管理命令：`python manage.py sync_orders [--account <id> | --all]`
+- `auto_trade` 循环 / 视图接入自动同步
+
+### 日终对账（`trading/reconcile.py`）
+- 管理命令：`python manage.py reconcile [--account <id> | --all]`
+- 券商持仓 → `Position`、资金 → 账户快照、`DailyPnL` 回写
+
+## 管理命令一览
+| 命令 | 作用 |
+|---|---|
+| `auto_trade` | 扫描信号并自动下单（支持 `--loop` 守护） |
+| `sync_orders` | 回查券商成交，更新 `Order` 状态机与 `Trade` |
+| `reconcile` | 日终对账，券商持仓 / 资金回写数据库 |
+
 ## 安全说明
 - `db.sqlite3`、`.env`、`venv/`、`.workbuddy/` 等含敏感信息的文件已 gitignore，不会上传。
 - 接入实盘前请看 `docs/qmt-setup.md`。
