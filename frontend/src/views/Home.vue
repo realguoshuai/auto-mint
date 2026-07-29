@@ -156,11 +156,12 @@
                 </span>
               </template>
             </el-table-column>
-            <el-table-column label="止损/止盈" width="92">
+            <el-table-column label="风控" width="104">
               <template #default="{ row }">
                 <div class="rule-cell">
                   <span class="sl" :title="`止损 ${ruleOf(row).sl ?? '默认'}`">{{ ruleOf(row).sl != null ? ruleOf(row).sl + '%' : '—' }}</span>
-                  <span class="tp" :title="`止盈 ${ruleOf(row).tp ?? '默认'}`">{{ ruleOf(row).tp != null ? ruleOf(row).tp + '%' : '—' }}</span>
+                  <span class="tp" :title="`止盈 ${ruleOf(row).tp != null ? ruleOf(row).tp + '%' : '默认'}`">{{ ruleOf(row).tp != null ? ruleOf(row).tp + '%' : '—' }}</span>
+                  <span v-if="ruleOf(row).trail != null" class="tr" :title="`移动止盈 回撤${ruleOf(row).trail}% / 激活${ruleOf(row).trail_act ?? '0'}%`">移{{ ruleOf(row).trail }}%</span>
                 </div>
               </template>
             </el-table-column>
@@ -190,6 +191,16 @@
         <span class="dlg-label">止盈(%)</span>
         <el-input-number v-model="ruleDialog.tp" :min="0" :max="200" :step="0.5" :precision="2" controls-position="right" />
       </div>
+      <el-divider content-position="left">移动止盈</el-divider>
+      <div class="dlg-row">
+        <span class="dlg-label">激活涨幅(%)</span>
+        <el-input-number v-model="ruleDialog.trail_act" :min="0" :max="100" :step="1" :precision="2" controls-position="right" />
+      </div>
+      <div class="dlg-row">
+        <span class="dlg-label">回撤卖出(%)</span>
+        <el-input-number v-model="ruleDialog.trail" :min="0" :max="50" :step="0.5" :precision="2" controls-position="right" />
+      </div>
+      <div class="dlg-tip">盈利达到“激活涨幅”后启动跟踪，价格从最高点回落“回撤卖出”比例即自动卖出锁利。</div>
       <template #footer>
         <el-button @click="ruleDialog.visible = false">取消</el-button>
         <el-button type="primary" @click="saveRule">保存</el-button>
@@ -206,6 +217,16 @@
         <span class="dlg-label">默认止盈(%)</span>
         <el-input-number v-model="defaultDialog.tp" :min="0" :max="200" :step="0.5" :precision="2" controls-position="right" />
       </div>
+      <el-divider content-position="left">默认移动止盈</el-divider>
+      <div class="dlg-row">
+        <span class="dlg-label">激活涨幅(%)</span>
+        <el-input-number v-model="defaultDialog.trail_act" :min="0" :max="100" :step="1" :precision="2" controls-position="right" />
+      </div>
+      <div class="dlg-row">
+        <span class="dlg-label">回撤卖出(%)</span>
+        <el-input-number v-model="defaultDialog.trail" :min="0" :max="50" :step="0.5" :precision="2" controls-position="right" />
+      </div>
+      <div class="dlg-tip">留空表示关闭账户默认移动止盈；个股“风控”可单独覆盖。</div>
       <template #footer>
         <el-button @click="defaultDialog.visible = false">取消</el-button>
         <el-button type="primary" @click="saveDefault">保存默认</el-button>
@@ -232,13 +253,15 @@ const autoRefresh = ref(false)
 const lastScan = ref('')
 let timer = null
 
-// 止损/止盈相关状态
-const exitRules = ref({})            // { stock_code: { sl, tp, enabled } }
+// 止损/止盈/移动止盈相关状态
+const exitRules = ref({})            // { stock_code: { sl, tp, trail, trail_act, enabled } }
 const defaultStop = ref(null)
 const defaultTake = ref(null)
+const defaultTrail = ref(null)
+const defaultTrailAct = ref(null)
 const checking = ref(false)
-const ruleDialog = reactive({ visible: false, stock_code: '', stock_name: '', sl: null, tp: null })
-const defaultDialog = reactive({ visible: false, sl: null, tp: null })
+const ruleDialog = reactive({ visible: false, stock_code: '', stock_name: '', sl: null, tp: null, trail: null, trail_act: null })
+const defaultDialog = reactive({ visible: false, sl: null, tp: null, trail: null, trail_act: null })
 
 const pendingCount = computed(() => signals.value.filter(s => s.status === 'pending').length)
 
@@ -281,9 +304,11 @@ async function loadExitRules() {
     const res = await api.get(`/accounts/${accountId.value}/exit_rules/`)
     defaultStop.value = res.default_stop_loss_pct
     defaultTake.value = res.default_take_profit_pct
+    defaultTrail.value = res.default_trailing_stop_pct
+    defaultTrailAct.value = res.default_trailing_activation_pct
     const map = {}
     for (const r of (res.rules || [])) {
-      map[r.stock_code] = { sl: r.stop_loss_pct, tp: r.take_profit_pct, enabled: r.enabled }
+      map[r.stock_code] = { sl: r.stop_loss_pct, tp: r.take_profit_pct, trail: r.trailing_stop_pct, trail_act: r.trailing_activation_pct, enabled: r.enabled }
     }
     exitRules.value = map
   } catch (e) {
@@ -293,8 +318,8 @@ async function loadExitRules() {
 
 function ruleOf(row) {
   const r = exitRules.value[row.stock_code]
-  if (r) return { sl: r.sl, tp: r.tp }
-  return { sl: defaultStop.value, tp: defaultTake.value }
+  if (r) return { sl: r.sl, tp: r.tp, trail: r.trail, trail_act: r.trail_act }
+  return { sl: defaultStop.value, tp: defaultTake.value, trail: defaultTrail.value, trail_act: defaultTrailAct.value }
 }
 
 function openRuleDialog(row) {
@@ -304,6 +329,8 @@ function openRuleDialog(row) {
   ruleDialog.stock_name = row.stock_name
   ruleDialog.sl = r.sl ?? null
   ruleDialog.tp = r.tp ?? null
+  ruleDialog.trail = r.trail ?? null
+  ruleDialog.trail_act = r.trail_act ?? null
 }
 
 async function saveRule() {
@@ -312,6 +339,8 @@ async function saveRule() {
       stock_code: ruleDialog.stock_code,
       stop_loss_pct: ruleDialog.sl,
       take_profit_pct: ruleDialog.tp,
+      trailing_stop_pct: ruleDialog.trail,
+      trailing_activation_pct: ruleDialog.trail_act,
     })
     ruleDialog.visible = false
     ElMessage.success('已保存风控规则')
@@ -325,6 +354,8 @@ function openDefaultDialog() {
   defaultDialog.visible = true
   defaultDialog.sl = defaultStop.value ?? null
   defaultDialog.tp = defaultTake.value ?? null
+  defaultDialog.trail = defaultTrail.value ?? null
+  defaultDialog.trail_act = defaultTrailAct.value ?? null
 }
 
 async function saveDefault() {
@@ -332,6 +363,8 @@ async function saveDefault() {
     await api.patch(`/accounts/${accountId.value}/`, {
       default_stop_loss_pct: defaultDialog.sl,
       default_take_profit_pct: defaultDialog.tp,
+      default_trailing_stop_pct: defaultDialog.trail,
+      default_trailing_activation_pct: defaultDialog.trail_act,
     })
     defaultDialog.visible = false
     ElMessage.success('已保存账户默认风控')
@@ -490,8 +523,10 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
 .rule-cell { display: flex; flex-direction: column; line-height: 1.3; font-size: 12px; }
 .rule-cell .sl { color: #d5443a; }
 .rule-cell .tp { color: #0f9d68; }
+.rule-cell .tr { color: #c47d1a; }
 .panel-actions { display: flex; gap: 8px; }
 
 .dlg-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
 .dlg-label { color: var(--am-ink-2); font-size: 13px; }
+.dlg-tip { font-size: 12px; color: var(--am-ink-2); line-height: 1.5; margin-top: 4px; }
 </style>

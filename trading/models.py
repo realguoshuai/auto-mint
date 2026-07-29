@@ -23,6 +23,9 @@ class Account(models.Model):
     # 账户级默认止损/止盈比例（百分比，如 5.00 表示 5%）；未配置个股规则时生效
     default_stop_loss_pct = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True, verbose_name='默认止损(%)')
     default_take_profit_pct = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True, verbose_name='默认止盈(%)')
+    # 账户级默认移动止盈（百分比）；未配置个股规则时生效。trailing_stop_pct 为从高点回撤比例，trailing_activation_pct 为激活所需盈利比例
+    default_trailing_stop_pct = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True, verbose_name='默认移动止盈回撤(%)')
+    default_trailing_activation_pct = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True, verbose_name='默认移动止盈激活(%)')
     is_active = models.BooleanField(default=True, verbose_name='是否启用')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -140,15 +143,20 @@ class Position(models.Model):
 
 
 class ExitRule(models.Model):
-    """持仓级止损/止盈规则（半自动风控离场层配置）。
+    """持仓级止损/止盈/移动止盈规则（半自动风控离场层配置）。
 
-    监控时按 (账户, 股票) 查找；若不存在则回退到账户的默认止损/止盈比例。
-    stop_loss_pct / take_profit_pct 为百分比（如 5.00 表示 5%）。
+    监控时按 (账户, 股票) 查找；若不存在则回退到账户的默认比例。
+    stop_loss_pct / take_profit_pct / trailing_stop_pct / trailing_activation_pct 均为百分比（如 5.00 表示 5%）。
+    trailing_peak_price 为移动止盈运行时记录的价格峰值（持久化，清仓后重置）。
     """
     account = models.ForeignKey(Account, on_delete=models.CASCADE, verbose_name='账户')
     stock = models.ForeignKey('data.Stock', on_delete=models.CASCADE, verbose_name='股票')
     stop_loss_pct = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True, verbose_name='止损比例(%)')
     take_profit_pct = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True, verbose_name='止盈比例(%)')
+    # 移动止盈：盈利达到 activation% 后启动跟踪，价格从峰值回撤 stop% 即卖出
+    trailing_activation_pct = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True, verbose_name='移动止盈激活(%)')
+    trailing_stop_pct = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True, verbose_name='移动止盈回撤(%)')
+    trailing_peak_price = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True, verbose_name='移动止盈峰值价')
     enabled = models.BooleanField(default=True, verbose_name='是否启用')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

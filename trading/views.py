@@ -32,12 +32,14 @@ class AccountViewSet(viewsets.ModelViewSet):
         return Response({
             'default_stop_loss_pct': account.default_stop_loss_pct,
             'default_take_profit_pct': account.default_take_profit_pct,
+            'default_trailing_stop_pct': account.default_trailing_stop_pct,
+            'default_trailing_activation_pct': account.default_trailing_activation_pct,
             'rules': ExitRuleSerializer(rules, many=True).data,
         })
 
     @action(detail=True, methods=['post'])
     def set_exit_rule(self, request, pk=None):
-        """设置/更新个股止损止盈规则。体：{stock_code, stop_loss_pct?, take_profit_pct?, enabled?}"""
+        """设置/更新个股风控规则。体：{stock_code, stop_loss_pct?, take_profit_pct?, trailing_stop_pct?, trailing_activation_pct?, enabled?}"""
         account = self.get_object()
         stock_code = request.data.get('stock_code')
         if not stock_code:
@@ -47,11 +49,15 @@ class AccountViewSet(viewsets.ModelViewSet):
             return Response({'code': 400, 'message': '股票不存在'}, status=status.HTTP_400_BAD_REQUEST)
         sl = request.data.get('stop_loss_pct')
         tp = request.data.get('take_profit_pct')
+        trail = request.data.get('trailing_stop_pct')
+        trail_act = request.data.get('trailing_activation_pct')
         rule, _ = ExitRule.objects.update_or_create(
             account=account, stock=stock,
             defaults={
                 'stop_loss_pct': sl if sl not in (None, '') else None,
                 'take_profit_pct': tp if tp not in (None, '') else None,
+                'trailing_stop_pct': trail if trail not in (None, '') else None,
+                'trailing_activation_pct': trail_act if trail_act not in (None, '') else None,
                 'enabled': request.data.get('enabled', True),
             })
         return Response({'code': 200, 'message': '已保存', 'data': ExitRuleSerializer(rule).data})
