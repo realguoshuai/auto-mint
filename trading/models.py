@@ -20,6 +20,9 @@ class Account(models.Model):
     account_id = models.CharField(max_length=50, verbose_name='账户ID')
     api_key = models.CharField(max_length=200, blank=True, verbose_name='API密钥')
     api_secret = models.CharField(max_length=200, blank=True, verbose_name='API密钥')
+    # 账户级默认止损/止盈比例（百分比，如 5.00 表示 5%）；未配置个股规则时生效
+    default_stop_loss_pct = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True, verbose_name='默认止损(%)')
+    default_take_profit_pct = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True, verbose_name='默认止盈(%)')
     is_active = models.BooleanField(default=True, verbose_name='是否启用')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -134,6 +137,30 @@ class Position(models.Model):
 
     def __str__(self):
         return f'{self.account.name} - {self.stock.code} - {self.quantity}股'
+
+
+class ExitRule(models.Model):
+    """持仓级止损/止盈规则（半自动风控离场层配置）。
+
+    监控时按 (账户, 股票) 查找；若不存在则回退到账户的默认止损/止盈比例。
+    stop_loss_pct / take_profit_pct 为百分比（如 5.00 表示 5%）。
+    """
+    account = models.ForeignKey(Account, on_delete=models.CASCADE, verbose_name='账户')
+    stock = models.ForeignKey('data.Stock', on_delete=models.CASCADE, verbose_name='股票')
+    stop_loss_pct = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True, verbose_name='止损比例(%)')
+    take_profit_pct = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True, verbose_name='止盈比例(%)')
+    enabled = models.BooleanField(default=True, verbose_name='是否启用')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = '止损止盈规则'
+        verbose_name_plural = '止损止盈规则'
+        unique_together = ['account', 'stock']
+        ordering = ['account', 'stock']
+
+    def __str__(self):
+        return f'{self.account.name} - {self.stock.code} - 止损{self.stop_loss_pct}%/止盈{self.take_profit_pct}%'
 
 
 class DailyPnL(models.Model):

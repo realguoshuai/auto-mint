@@ -131,21 +131,43 @@
         <el-card shadow="never" class="panel">
           <div class="panel-head">
             <span class="panel-title">当前持仓</span>
+            <div class="panel-actions">
+              <el-button size="small" @click="openDefaultDialog">
+                <el-icon><Setting /></el-icon> 默认风控
+              </el-button>
+              <el-button size="small" type="warning" :loading="checking" @click="checkExit">
+                <el-icon><Bell /></el-icon> 检查止损
+              </el-button>
+            </div>
           </div>
           <el-table :data="positions" v-loading="loadingSummary" size="small" height="460">
-            <el-table-column prop="stock_code" label="代码" width="90" />
-            <el-table-column prop="quantity" label="数量" width="80" align="right" />
-            <el-table-column label="成本价" width="80" align="right">
+            <el-table-column prop="stock_code" label="代码" width="78" />
+            <el-table-column prop="quantity" label="数量" width="64" align="right" />
+            <el-table-column label="成本" width="68" align="right">
               <template #default="{ row }">{{ row.avg_cost?.toFixed(2) }}</template>
             </el-table-column>
-            <el-table-column label="现价" width="80" align="right">
+            <el-table-column label="现价" width="68" align="right">
               <template #default="{ row }">{{ row.current_price?.toFixed(2) }}</template>
             </el-table-column>
-            <el-table-column label="盈亏" width="90" align="right">
+            <el-table-column label="盈亏" width="74" align="right">
               <template #default="{ row }">
                 <span :class="row.unrealized_pnl >= 0 ? 'up' : 'down'">
-                  {{ row.unrealized_pnl >= 0 ? '+' : '' }}{{ row.unrealized_pnl?.toFixed(0) }}
+                  {{ row.unrealized_pnl >= 0 ? '+' : '' }}{{ (row.unrealized_pnl || 0).toFixed(0) }}
                 </span>
+              </template>
+            </el-table-column>
+            <el-table-column label="止损/止盈" width="92">
+              <template #default="{ row }">
+                <div class="rule-cell">
+                  <span class="sl" :title="`止损 ${ruleOf(row).sl ?? '默认'}`">{{ ruleOf(row).sl != null ? ruleOf(row).sl + '%' : '—' }}</span>
+                  <span class="tp" :title="`止盈 ${ruleOf(row).tp ?? '默认'}`">{{ ruleOf(row).tp != null ? ruleOf(row).tp + '%' : '—' }}</span>
+                </div>
+              </template>
+            </el-table-column>
+            <el-table-column label="操作" width="116" fixed="right">
+              <template #default="{ row }">
+                <el-button link type="primary" size="small" @click="openRuleDialog(row)">风控</el-button>
+                <el-button link type="danger" size="small" @click="closePos(row)">平仓</el-button>
               </template>
             </el-table-column>
           </el-table>
@@ -153,6 +175,42 @@
         </el-card>
       </el-col>
     </el-row>
+
+    <!-- 个股止损止盈规则 -->
+    <el-dialog v-model="ruleDialog.visible" title="设置止损止盈" width="360px">
+      <div class="dlg-row">
+        <span class="dlg-label">标的</span>
+        <span>{{ ruleDialog.stock_name }}（{{ ruleDialog.stock_code }}）</span>
+      </div>
+      <div class="dlg-row">
+        <span class="dlg-label">止损(%)</span>
+        <el-input-number v-model="ruleDialog.sl" :min="0" :max="50" :step="0.5" :precision="2" controls-position="right" />
+      </div>
+      <div class="dlg-row">
+        <span class="dlg-label">止盈(%)</span>
+        <el-input-number v-model="ruleDialog.tp" :min="0" :max="200" :step="0.5" :precision="2" controls-position="right" />
+      </div>
+      <template #footer>
+        <el-button @click="ruleDialog.visible = false">取消</el-button>
+        <el-button type="primary" @click="saveRule">保存</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 账户默认风控 -->
+    <el-dialog v-model="defaultDialog.visible" title="账户默认止损止盈" width="360px">
+      <div class="dlg-row">
+        <span class="dlg-label">默认止损(%)</span>
+        <el-input-number v-model="defaultDialog.sl" :min="0" :max="50" :step="0.5" :precision="2" controls-position="right" />
+      </div>
+      <div class="dlg-row">
+        <span class="dlg-label">默认止盈(%)</span>
+        <el-input-number v-model="defaultDialog.tp" :min="0" :max="200" :step="0.5" :precision="2" controls-position="right" />
+      </div>
+      <template #footer>
+        <el-button @click="defaultDialog.visible = false">取消</el-button>
+        <el-button type="primary" @click="saveDefault">保存默认</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -173,6 +231,14 @@ const loadingSummary = ref(false)
 const autoRefresh = ref(false)
 const lastScan = ref('')
 let timer = null
+
+// 止损/止盈相关状态
+const exitRules = ref({})            // { stock_code: { sl, tp, enabled } }
+const defaultStop = ref(null)
+const defaultTake = ref(null)
+const checking = ref(false)
+const ruleDialog = reactive({ visible: false, stock_code: '', stock_name: '', sl: null, tp: null })
+const defaultDialog = reactive({ visible: false, sl: null, tp: null })
 
 const pendingCount = computed(() => signals.value.filter(s => s.status === 'pending').length)
 
@@ -200,11 +266,109 @@ async function loadSummary() {
     const res = await api.get(`/accounts/${accountId.value}/summary/`)
     summary.value = res
     positions.value = res.positions || []
+    await loadExitRules()
   } catch (e) {
     summary.value = null
     positions.value = []
   } finally {
     loadingSummary.value = false
+  }
+}
+
+async function loadExitRules() {
+  if (!accountId.value) return
+  try {
+    const res = await api.get(`/accounts/${accountId.value}/exit_rules/`)
+    defaultStop.value = res.default_stop_loss_pct
+    defaultTake.value = res.default_take_profit_pct
+    const map = {}
+    for (const r of (res.rules || [])) {
+      map[r.stock_code] = { sl: r.stop_loss_pct, tp: r.take_profit_pct, enabled: r.enabled }
+    }
+    exitRules.value = map
+  } catch (e) {
+    exitRules.value = {}
+  }
+}
+
+function ruleOf(row) {
+  const r = exitRules.value[row.stock_code]
+  if (r) return { sl: r.sl, tp: r.tp }
+  return { sl: defaultStop.value, tp: defaultTake.value }
+}
+
+function openRuleDialog(row) {
+  const r = exitRules.value[row.stock_code] || {}
+  ruleDialog.visible = true
+  ruleDialog.stock_code = row.stock_code
+  ruleDialog.stock_name = row.stock_name
+  ruleDialog.sl = r.sl ?? null
+  ruleDialog.tp = r.tp ?? null
+}
+
+async function saveRule() {
+  try {
+    const res = await api.post(`/accounts/${accountId.value}/set_exit_rule/`, {
+      stock_code: ruleDialog.stock_code,
+      stop_loss_pct: ruleDialog.sl,
+      take_profit_pct: ruleDialog.tp,
+    })
+    ruleDialog.visible = false
+    ElMessage.success('已保存风控规则')
+    await loadExitRules()
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.message || '保存失败')
+  }
+}
+
+function openDefaultDialog() {
+  defaultDialog.visible = true
+  defaultDialog.sl = defaultStop.value ?? null
+  defaultDialog.tp = defaultTake.value ?? null
+}
+
+async function saveDefault() {
+  try {
+    await api.patch(`/accounts/${accountId.value}/`, {
+      default_stop_loss_pct: defaultDialog.sl,
+      default_take_profit_pct: defaultDialog.tp,
+    })
+    defaultDialog.visible = false
+    ElMessage.success('已保存账户默认风控')
+    await loadExitRules()
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.message || '保存失败')
+  }
+}
+
+async function closePos(row) {
+  try {
+    await ElMessageBox.confirm(
+      `确认对 ${row.stock_name}（${row.stock_code}）市价平仓？`, '手动平仓', { type: 'warning' }
+    )
+    const res = await api.post(`/accounts/${accountId.value}/close_position/`, { stock_code: row.stock_code })
+    ElMessage.success(res.message || '已平仓')
+    await loadSummary()
+  } catch (e) {
+    if (e !== 'cancel') ElMessage.error(e?.response?.data?.message || '平仓失败')
+  }
+}
+
+async function checkExit() {
+  checking.value = true
+  try {
+    const res = await api.post(`/accounts/${accountId.value}/monitor_exit/`)
+    const fired = (res.actions || []).filter(a => a.ok)
+    if (fired.length) {
+      ElMessage.success(`触发 ${fired.length} 笔离场：${fired.map(a => a.stock_code + a.action).join('、')}`)
+    } else {
+      ElMessage.info('检查完成，无持仓触发止损/止盈')
+    }
+    await loadSummary()
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.message || '检查失败')
+  } finally {
+    checking.value = false
   }
 }
 
@@ -322,4 +486,12 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
 .up { color: #d5443a; }
 .down { color: #0f9d68; }
 .done-text { color: var(--am-ink-2); }
+
+.rule-cell { display: flex; flex-direction: column; line-height: 1.3; font-size: 12px; }
+.rule-cell .sl { color: #d5443a; }
+.rule-cell .tp { color: #0f9d68; }
+.panel-actions { display: flex; gap: 8px; }
+
+.dlg-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+.dlg-label { color: var(--am-ink-2); font-size: 13px; }
 </style>

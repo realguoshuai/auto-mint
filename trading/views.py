@@ -3,12 +3,13 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from django_filters.rest_framework import DjangoFilterBackend
 from datetime import datetime
-from .models import Account, Order, Trade, Position, DailyPnL
+from .models import Account, Order, Trade, Position, DailyPnL, ExitRule
 from .serializers import (
     AccountSerializer, OrderSerializer, TradeSerializer, 
-    PositionSerializer, DailyPnLSerializer
+    PositionSerializer, DailyPnLSerializer, ExitRuleSerializer
 )
 from .broker import get_broker, reset_broker
+from .exits import monitor_account, close_position
 from data.models import Stock
 import logging
 
@@ -22,6 +23,65 @@ class AccountViewSet(viewsets.ModelViewSet):
     filter_backends = [DjangoFilterBackend, filters.SearchFilter]
     filterset_fields = ['broker', 'is_active']
     search_fields = ['name', 'account_id']
+
+    @action(detail=True, methods=['get'])
+    def exit_rules(self, request, pk=None):
+        """获取账户止损/止盈规则（含账户默认与个股规则）。"""
+        account = self.get_object()
+        rules = ExitRule.objects.filter(account=account).select_related('stock')
+        return Response({
+            'default_stop_loss_pct': account.default_stop_loss_pct,
+            'default_take_profit_pct': account.default_take_profit_pct,
+            'rules': ExitRuleSerializer(rules, many=True).data,
+        })
+
+    @action(detail=True, methods=['post'])
+    def set_exit_rule(self, request, pk=None):
+        """设置/更新个股止损止盈规则。体：{stock_code, stop_loss_pct?, take_profit_pct?, enabled?}"""
+        account = self.get_object()
+        stock_code = request.data.get('stock_code')
+        if not stock_code:
+            return Response({'code': 400, 'message': '缺少 stock_code'}, status=status.HTTP_400_BAD_REQUEST)
+        stock = Stock.objects.filter(code=stock_code).first()
+        if not stock:
+            return Response({'code': 400, 'message': '股票不存在'}, status=status.HTTP_400_BAD_REQUEST)
+        sl = request.data.get('stop_loss_pct')
+        tp = request.data.get('take_profit_pct')
+        rule, _ = ExitRule.objects.update_or_create(
+            account=account, stock=stock,
+            defaults={
+                'stop_loss_pct': sl if sl not in (None, '') else None,
+                'take_profit_pct': tp if tp not in (None, '') else None,
+                'enabled': request.data.get('enabled', True),
+            })
+        return Response({'code': 200, 'message': '已保存', 'data': ExitRuleSerializer(rule).data})
+
+    @action(detail=True, methods=['post'])
+    def monitor_exit(self, request, pk=None):
+        """检查该账户持仓是否触发止损/止盈并自动平仓。在后端进程内执行（共享 mock 内存态）。"""
+        account = self.get_object()
+        try:
+            actions = monitor_account(account, dry_run=False)
+        except Exception as e:
+            return Response({'code': 400, 'message': f'监控失败：{e}'}, status=status.HTTP_400_BAD_REQUEST)
+        triggered = [a for a in actions if a.get('ok')]
+        return Response({
+            'code': 200,
+            'message': f'检查完成，触发 {len(triggered)} 笔离场',
+            'actions': actions,
+        })
+
+    @action(detail=True, methods=['post'])
+    def close_position(self, request, pk=None):
+        """手动平仓：卖出该标的全部可用持仓。体：{stock_code}"""
+        account = self.get_object()
+        stock_code = request.data.get('stock_code')
+        if not stock_code:
+            return Response({'code': 400, 'message': '缺少 stock_code'}, status=status.HTTP_400_BAD_REQUEST)
+        ok, msg, order_id = close_position(account, stock_code)
+        if not ok:
+            return Response({'code': 400, 'message': msg}, status=status.HTTP_400_BAD_REQUEST)
+        return Response({'code': 200, 'message': f'已平仓：{msg}', 'order_id': order_id})
 
     @action(detail=True, methods=['get'])
     def summary(self, request, pk=None):
@@ -162,6 +222,14 @@ class PositionViewSet(viewsets.ModelViewSet):
         broker = get_broker(account_id)
         info = broker.get_account_info()
         return Response(info.get('positions', []))
+
+
+class ExitRuleViewSet(viewsets.ModelViewSet):
+    """止损止盈规则管理"""
+    queryset = ExitRule.objects.all().select_related('account', 'stock')
+    serializer_class = ExitRuleSerializer
+    filter_backends = [DjangoFilterBackend]
+    filterset_fields = ['account', 'stock', 'enabled']
 
 
 class DailyPnLViewSet(viewsets.ReadOnlyModelViewSet):

@@ -1,5 +1,5 @@
 from rest_framework import serializers
-from .models import Account, Order, Trade, Position, DailyPnL
+from .models import Account, Order, Trade, Position, DailyPnL, ExitRule
 
 
 class AccountSerializer(serializers.ModelSerializer):
@@ -59,4 +59,13 @@ class DailyPnLSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = DailyPnL
+        fields = '__all__'
+
+
+class ExitRuleSerializer(serializers.ModelSerializer):
+    stock_code = serializers.CharField(source='stock.code', read_only=True)
+    stock_name = serializers.CharField(source='stock.name', read_only=True)
+
+    class Meta:
+        model = ExitRule
         fields = '__all__'
