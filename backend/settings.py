@@ -172,3 +172,8 @@ TUSHARE_TOKEN = ''
 # miniQMT 客户端 userdata_mini 目录；可用环境变量 QMT_MINI_PATH 覆盖
 QMT_MINI_PATH = os.environ.get('QMT_MINI_PATH', r'D:\国金QMT\userdata_mini')
 QMT_SESSION_ID = int(os.environ.get('QMT_SESSION_ID', '111'))
+
+# ---------- 通知配置（守护进程 / 自动交易 / 风控离场） ----------
+# 后端列表：'log' 写文件（默认、零依赖），'agent_mail' 通过 HTTP webhook 推送 Agent Mail。
+# Agent Mail 需在环境变量 AGENT_MAIL_WEBHOOK 配置中继地址后才会真正推送（未配置时仅警告跳过）。
+NOTIFIER_BACKENDS = ['log']
