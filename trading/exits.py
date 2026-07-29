@@ -18,7 +18,7 @@ from decimal import Decimal
 from django.utils import timezone
 
 from .models import Account, Order, ExitRule
-from .broker import get_broker
+from .broker import get_broker, MockBroker
 from .risk import assess_order
 
 logger = logging.getLogger(__name__)
@@ -106,12 +106,40 @@ def close_position(account, stock_code):
     return ok, msg, (order.order_id if order else None)
 
 
+def _refresh_mock_prices(broker, account):
+    """mock 模式下，把数据库最新行情灌入 broker，使监控能看到实时价。
+
+    实盘（QMT/东财）行情由券商客户端提供，无需此步；此处仅对 MockBroker 生效。
+    优先用 RealtimeQuote，回退到最新 MinuteBar 收盘价。
+    """
+    if not isinstance(broker, MockBroker):
+        return
+    from data.models import RealtimeQuote, MinuteBar
+    held = [p['stock_code'] for p in broker.get_account_info().get('positions', [])]
+    if not held:
+        return
+    from data.models import Stock
+    stocks = {s.code: s for s in Stock.objects.filter(code__in=held)}
+    for code, stock in stocks.items():
+        price = None
+        rq = RealtimeQuote.objects.filter(stock=stock).order_by('-timestamp').first()
+        if rq:
+            price = rq.price
+        else:
+            mb = MinuteBar.objects.filter(stock=stock).order_by('-timestamp').first()
+            if mb:
+                price = mb.close
+        if price:
+            broker.update_market_data(code, float(price))
+
+
 def monitor_account(account, dry_run=False):
     """检查单个账户的持仓是否触发止损/止盈，触发则自动卖出。
 
     :return: 动作列表，每项含 stock_code / action / price / available / ok / message
     """
     broker = get_broker(account_id=account.account_id, broker_type=account.broker)
+    _refresh_mock_prices(broker, account)  # mock 模式拉取最新价，使监控可见实时行情
     info = broker.get_account_info()
     positions = info.get('positions', []) or []
     actions = []
