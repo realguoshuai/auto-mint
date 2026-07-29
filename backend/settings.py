@@ -169,9 +169,17 @@ CELERY_TIMEZONE = 'Asia/Shanghai'
 TUSHARE_TOKEN = ''
 
 # ---------- 迅投 miniQMT 配置 ----------
-# miniQMT 客户端 userdata_mini 目录；可用环境变量 QMT_MINI_PATH 覆盖
-QMT_MINI_PATH = os.environ.get('QMT_MINI_PATH', r'D:\国金QMT\userdata_mini')
+# miniQMT 客户端 userdata_mini 目录；可用环境变量 QMT_MINI_PATH 覆盖。
+# 平安证券请指向平安版 QMT 客户端的 userdata_mini（如 D:\平安证券QMT\userdata_mini）。
+# QMT_SESSION_ID 是迅投分配的客户号（非资金账号），由开户券商提供，务必从券商处获取真实值。
+QMT_MINI_PATH = os.environ.get('QMT_MINI_PATH', r'D:\平安证券QMT\userdata_mini')
 QMT_SESSION_ID = int(os.environ.get('QMT_SESSION_ID', '111'))
+
+# ---------- 实盘保护：演练模式（DRY_RUN）----------
+# 默认开启演练：接真实券商（平安/招商/...）后，自动交易与风控离场不会真正报单/卖出，
+# 仅做风控预演并推送通知；确认信号、风控、报单参数无误后，设环境变量 AUTO_MINT_DRY_RUN=0 切换为真钱交易。
+# mock 模拟账户不受此开关影响（无真实资金）。
+AUTO_MINT_DRY_RUN = os.environ.get('AUTO_MINT_DRY_RUN', '1') == '1'
 
 # ---------- 通知配置（守护进程 / 自动交易 / 风控离场） ----------
 # 后端列表：'log' 写文件（默认、零依赖），'agent_mail' 通过 HTTP webhook 推送 Agent Mail。

@@ -18,7 +18,7 @@ from trading.order_sync import sync_order_status
 from trading.notifications import notify
 
 
-def run_trade_cycle(account, side='both', notifier=None):
+def run_trade_cycle(account, side='both', notifier=None, dry_run=False):
     """单个账户的一轮交易（扫描+下单+同步）。返回 (executed, synced)。
 
     供 auto_trade 命令与 run_daemon 守护进程共用。
@@ -53,8 +53,13 @@ def run_trade_cycle(account, side='both', notifier=None):
         if limit and (done + executed) >= limit:
             send('已达每日交易上限', f'{account.name} 今日上限 {limit} 已用尽，余下信号跳过', level='warning', account=account.account_id)
             break
-        success, payload = execute_signal(sig, account)
+        success, payload = execute_signal(sig, account, dry_run=dry_run)
         if success:
+            if payload.get('dry_run'):
+                verb = '演练买入' if sig.signal_type == 'buy' else '演练卖出'
+                send(f'{verb}(未真实报单)', f'{payload["stock_code"]} {payload["quantity"]}股 @ {payload["price"]}（{account.name}）',
+                     level='info', account=account.account_id)
+                continue
             executed += 1
             verb = '自动买入' if sig.signal_type == 'buy' else '自动卖出'
             send(f'{verb}成交', f'{payload["stock_code"]} {payload["quantity"]}股 @ {payload["price"]}（{account.name}）',
@@ -78,6 +83,8 @@ class Command(BaseCommand):
         parser.add_argument('--interval', type=int, default=60, help='循环间隔秒数')
         parser.add_argument('--side', type=str, default='both', choices=['buy', 'sell', 'both'],
                             help='自动执行方向（默认 both：买建底仓+卖昨日可用持仓；卖出由 T+1 可用持仓约束）')
+        parser.add_argument('--dry-run', dest='dry_run', action='store_true',
+                            help='演练模式：实盘不真正报单（仅风控预演+通知）。mock 账户不受影响。')
 
     def handle(self, *args, **opts):
         if opts['account']:
@@ -93,12 +100,12 @@ class Command(BaseCommand):
             try:
                 while True:
                     for acc in accounts:
-                        executed, synced = run_trade_cycle(acc, opts['side'])
+                        executed, synced = run_trade_cycle(acc, opts['side'], dry_run=opts['dry_run'])
                         self.stdout.write(f'>> {acc.name} 本轮自动执行 {executed} 笔，订单同步 {synced}')
                     time.sleep(opts['interval'])
             except KeyboardInterrupt:
                 self.stdout.write('已停止。')
         else:
             for acc in accounts:
-                executed, synced = run_trade_cycle(acc, opts['side'])
+                executed, synced = run_trade_cycle(acc, opts['side'], dry_run=opts['dry_run'])
                 self.stdout.write(f'>> {acc.name} 本轮自动执行 {executed} 笔，订单同步 {synced}')

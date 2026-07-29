@@ -14,7 +14,7 @@ from trading.broker import get_broker
 logger = logging.getLogger(__name__)
 
 
-def execute_signal(signal, account, price=None, quantity=None, max_positions=None):
+def execute_signal(signal, account, price=None, quantity=None, max_positions=None, dry_run=False):
     """从信号下单（半自动：先风控，再调券商）。
 
     :return: (success: bool, payload: dict)
@@ -35,6 +35,22 @@ def execute_signal(signal, account, price=None, quantity=None, max_positions=Non
     ok, reason, qty = assess_order(account, stock_code, direction, price, quantity, max_positions=mp)
     if not ok:
         return False, {'code': 400, 'message': f'风控未通过：{reason}'}
+
+    # 实盘保护：dry_run 且为非模拟账户时，只做风控预演，不实例化 broker / 不报单 / 不落库 / 不消耗信号。
+    # 接真实券商（平安等）初期务必保持演练，确认信号、风控、报单参数无误后再关。
+    if dry_run and account.broker != 'mock':
+        logger.info('[DRY-RUN] 模拟下单 %s %s %s股 @ %.2f (账户 %s, 未真正报单)',
+                    direction, stock_code, qty, price, account.name)
+        return True, {
+            'order_id': None,
+            'stock_code': stock_code,
+            'direction': direction,
+            'price': float(price),
+            'quantity': qty,
+            'account': account.name,
+            'signal_id': signal.id,
+            'dry_run': True,
+        }
 
     broker = get_broker(account_id=account.account_id, broker_type=account.broker)
     result = broker.place_order(stock_code, direction, float(price), qty)
@@ -72,4 +88,5 @@ def execute_signal(signal, account, price=None, quantity=None, max_positions=Non
         'quantity': qty,
         'account': account.name,
         'signal_id': signal.id,
+        'dry_run': False,
     }

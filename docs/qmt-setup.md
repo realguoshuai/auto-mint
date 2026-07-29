@@ -119,6 +119,20 @@ venv\Scripts\python.exe manage.py create_account --broker pa --account-id 你的
 2. 先查询：`GET /api/accounts/{id}/summary` 应显示真实资金与持仓；
 3. 实盘首单建议 100 股低价 ETF/股票，确认成交后再放开策略。
 
+### 7.5 接平安后先做演练（强烈建议，先不花真钱）
+系统内置 `DRY_RUN` 演练开关：开启时，自动交易（守护进程/auto_trade）与风控离场**不会真正报单或卖出**，仅跑完风控并把「将要下的单」推送通知给你，便于核对信号与报单参数。
+
+- **默认即演练**：`backend/settings.py` 中 `AUTO_MINT_DRY_RUN` 默认 `True`，守护进程启动会打印 `模式=演练(DRY-RUN)`。
+- **手动演练一轮**：
+  ```bat
+  venv\Scripts\python.exe manage.py auto_trade --account 你的平安资金账号 --dry-run
+  ```
+  观察通知里的「演练买入/演练卖出」是否与你预期一致。
+- **守护进程演练**：直接 `run_daemon` 会在演练模式下常驻，只模拟不下单。
+- **切真钱**：确认无误后，设环境变量 `AUTO_MINT_DRY_RUN=0` 再启动守护进程/auto_trade，即切换为真实报单。
+
+> 注意：`QMT_SESSION_ID` 是迅投分配的客户号（**不是**平安资金账号），由开户券商提供，请向客户经理索取真实值；填错会导致连接失败。
+
 ---
 
 ## 8. 已知约束 / 注意事项

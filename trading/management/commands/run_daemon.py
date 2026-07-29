@@ -77,6 +77,8 @@ class Command(BaseCommand):
         parser.add_argument('--monitor-interval', type=int, default=30, help='风控监控轮间隔秒数')
         parser.add_argument('--no-reconcile', action='store_true', help='关闭日终自动对账')
         parser.add_argument('--tick', type=int, default=5, help='主循环休眠秒数')
+        parser.add_argument('--dry-run', dest='dry_run', action='store_true', default=None,
+                            help='演练模式（覆盖 settings）：实盘不真正报单/卖出，仅风控预演+通知')
 
     def _install_signal_handlers(self):
         self._stop = False
@@ -111,12 +113,16 @@ class Command(BaseCommand):
         trade_interval = max(tick, opts['trade_interval'])
         monitor_interval = max(tick, opts['monitor_interval'])
         side = opts['side']
+        # 演练模式：命令行 --dry-run 优先；否则取 settings.AUTO_MINT_DRY_RUN（默认开启，保护实盘）
+        from django.conf import settings as _settings
+        dry_run = opts['dry_run'] if opts['dry_run'] is not None else getattr(_settings, 'AUTO_MINT_DRY_RUN', True)
         do_reconcile = not opts['no_reconcile']
 
-        notify('守护进程启动', f'监控 {len(accounts)} 个账户，交易轮 {trade_interval}s / 风控轮 {monitor_interval}s',
+        mode = '演练(DRY-RUN, 实盘不报单)' if dry_run else '实盘(真钱)'
+        notify('守护进程启动', f'监控 {len(accounts)} 个账户，模式={mode}，交易轮 {trade_interval}s / 风控轮 {monitor_interval}s',
                level='info', account=None)
         self.stdout.write(self.style.SUCCESS(
-            f'守护进程启动：{len(accounts)} 个账户，交易轮 {trade_interval}s / 风控轮 {monitor_interval}s'))
+            f'守护进程启动：{len(accounts)} 个账户，模式={mode}，交易轮 {trade_interval}s / 风控轮 {monitor_interval}s'))
 
         reconcile_done_date = None
         last_trade = last_monitor = 0.0
@@ -128,7 +134,7 @@ class Command(BaseCommand):
                 if now - last_trade >= trade_interval:
                     for acc in accounts:
                         try:
-                            executed, synced = run_trade_cycle(acc, side)
+                            executed, synced = run_trade_cycle(acc, side, dry_run=dry_run)
                             if executed or synced:
                                 self.stdout.write(f'[{acc.name}] 交易轮：执行 {executed} 笔 / 同步 {synced}')
                         except Exception as e:
@@ -139,7 +145,8 @@ class Command(BaseCommand):
                 if now - last_monitor >= monitor_interval:
                     for acc in accounts:
                         try:
-                            results = manage_positions(account_id=acc.account_id)
+                            results = manage_positions(account_id=acc.account_id,
+                                                       dry_run=dry_run and acc.broker != 'mock')
                             for item in results:
                                 aacc = item['account']
                                 for a in item['actions']:
