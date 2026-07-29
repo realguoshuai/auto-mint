@@ -3,6 +3,7 @@ import numpy as np
 from decimal import Decimal
 from datetime import datetime, timedelta
 from collections import defaultdict
+from itertools import product
 import logging
 
 from strategy.engine import get_strategy, STRATEGY_REGISTRY
@@ -363,11 +364,18 @@ class MultiStockBacktest:
     def __init__(self, initial_capital=100000):
         self.initial_capital = initial_capital
 
-    def run(self, strategy_type, data_dict, params=None):
-        """对多只股票分别运行回测后汇总"""
+    def run(self, strategy_type, data_dict, params=None, risk_config=None,
+            commission_rate=0.0003, slippage_rate=0.001,
+            stamp_duty_rate=0.0005, transfer_fee_rate=0.0001):
+        """对多只股票分别运行回测后汇总（风控/费率参数对齐实盘并透传）"""
         results = []
         for stock_code, df in data_dict.items():
-            engine = BacktestEngine(strategy_type, params, self.initial_capital)
+            engine = BacktestEngine(
+                strategy_type, params, self.initial_capital,
+                commission_rate=commission_rate, slippage_rate=slippage_rate,
+                risk_config=risk_config, stamp_duty_rate=stamp_duty_rate,
+                transfer_fee_rate=transfer_fee_rate,
+            )
             result = engine.run(df)
             if result:
                 result['stock_code'] = stock_code
@@ -409,3 +417,76 @@ def run_backtest(strategy_type, df, params=None, initial_capital=100000,
         transfer_fee_rate=transfer_fee_rate,
     )
     return engine.run(df)
+
+
+def grid_search(strategy_type, data, param_grid, base_params=None, metric='total_return',
+                initial_capital=100000, max_combos=60, risk_config=None,
+                commission_rate=0.0003, slippage_rate=0.001,
+                stamp_duty_rate=0.0005, transfer_fee_rate=0.0001, verbose=True):
+    """参数网格搜索：遍历 param_grid 所有组合，逐组回测并按指标排名。
+
+    :param data: 单标的 DataFrame（列: stock_code,timestamp,open,high,low,close,volume），
+                 或多标的 dict {stock_code: DataFrame}（每只独立回测后汇总）。
+    :param param_grid: 待搜索参数及取值，如 {'short_period': [5,10,20], 'long_period': [20,40,60]}
+    :param base_params: 基础固定参数（与网格参数合并后传入策略）
+    :param metric: 排序指标（默认 total_return）；支持 sharpe_ratio/win_rate/final_capital/
+                   profit_loss_ratio（越大越好）、max_drawdown（越小越好）
+    :param max_combos: 最大组合数上限（保护低配机器，超出截断到前 N 组）
+    :return: {'metric','combo_count','valid_count','results':[{rank,params,...metrics}],'best':{...}|None}
+    """
+    keys = list(param_grid.keys())
+    combos = list(product(*[param_grid[k] for k in keys]))
+    if len(combos) > max_combos:
+        logger.warning('网格搜索组合数 %d 超过 max_combos=%d，已截断到前 %d 组',
+                       len(combos), max_combos, max_combos)
+        combos = combos[:max_combos]
+
+    is_multistock = isinstance(data, dict)
+    metric_keys = ('total_return', 'final_capital', 'sharpe_ratio', 'max_drawdown',
+                   'win_rate', 'profit_loss_ratio', 'total_trades')
+    results = []
+    for idx, combo in enumerate(combos, 1):
+        params = dict(base_params or {})
+        for k, v in zip(keys, combo):
+            params[k] = v
+        try:
+            if is_multistock:
+                res = MultiStockBacktest(initial_capital).run(
+                    strategy_type, data, params,
+                    risk_config=risk_config, commission_rate=commission_rate,
+                    slippage_rate=slippage_rate, stamp_duty_rate=stamp_duty_rate,
+                    transfer_fee_rate=transfer_fee_rate)
+            else:
+                res = run_backtest(
+                    strategy_type, data, params=params,
+                    initial_capital=initial_capital, risk_config=risk_config,
+                    commission_rate=commission_rate, slippage_rate=slippage_rate,
+                    stamp_duty_rate=stamp_duty_rate, transfer_fee_rate=transfer_fee_rate)
+        except Exception as e:
+            logger.error('参数组合 %s 回测异常: %s', params, e)
+            continue
+        if res is None:
+            continue
+        row = {'params': dict(params)}
+        for mk in metric_keys:
+            row[mk] = res.get(mk, 0)
+        results.append(row)
+        if verbose:
+            logger.info('[%d/%d] %s -> 收益%.2f%% 夏普%.2f 回撤%.2f%%',
+                        idx, len(combos), params, row['total_return'],
+                        row['sharpe_ratio'], row['max_drawdown'])
+
+    higher_is_better = {'total_return': True, 'final_capital': True, 'sharpe_ratio': True,
+                        'win_rate': True, 'profit_loss_ratio': True, 'max_drawdown': False}
+    reverse = higher_is_better.get(metric, True)
+    results.sort(key=lambda r: r.get(metric, 0), reverse=reverse)
+    for i, r in enumerate(results, 1):
+        r['rank'] = i
+
+    return {
+        'metric': metric,
+        'combo_count': len(combos),
+        'valid_count': len(results),
+        'results': results,
+        'best': results[0] if results else None,
+    }
