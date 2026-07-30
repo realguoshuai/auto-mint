@@ -18,6 +18,9 @@
       <el-button :loading="loading" @click="loadAll">
         <el-icon><Refresh /></el-icon> 刷新
       </el-button>
+      <el-button type="danger" :loading="panicking" @click="panicStop">
+        <el-icon><SwitchButton /></el-icon> 紧急停止
+      </el-button>
     </div>
 
     <el-tabs v-model="activeTab">
@@ -239,6 +242,7 @@ const loadingPositions = ref(false)
 const loadingOrders = ref(false)
 const loadingTrades = ref(false)
 const loadingPnl = ref(false)
+const panicking = ref(false)
 
 const orderStatusTypes = {
   pending: { label: '待报', type: 'info' },
@@ -368,6 +372,29 @@ async function closePosition(row) {
     await loadPositions()
   } catch (e) {
     if (e !== 'cancel') ElMessage.error(e?.response?.data?.message || '平仓失败')
+  }
+}
+
+async function panicStop() {
+  if (!accountId.value) return
+  try {
+    await ElMessageBox.confirm(
+      '⚠️ 紧急停止（kill switch）将执行：\n1. 撤销该账户全部未成交委托\n2. 市价清掉全部可用持仓\n3. 关闭自动交易\n\n此操作会真实报单（花真钱），确定执行？',
+      '紧急停止',
+      { type: 'warning', confirmButtonText: '确认紧急停止', cancelButtonText: '取消' }
+    )
+  } catch (e) {
+    return  // 用户取消
+  }
+  panicking.value = true
+  try {
+    const res = await api.post(`/accounts/${accountId.value}/panic/`)
+    ElMessage.success(res.message || '紧急停止执行完毕')
+    await loadAll()
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.message || '紧急停止失败')
+  } finally {
+    panicking.value = false
   }
 }
 

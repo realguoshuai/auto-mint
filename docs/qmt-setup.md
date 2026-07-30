@@ -142,6 +142,8 @@ venv\Scripts\python.exe manage.py create_account --broker pa --account-id 你的
 
 > 安全网覆盖说明：演练模式对 `broker != 'mock'` 的账户，在 `execute_signal` 与三个券商 `place_order`（Mock / Qmt / 东方财富）中**提前返回、绝不触碰券商**；`monitor_exit` 也支持演练不真卖。这样接真券商初期即使手滑也能先零成本试跑。
 
+- **真钱兜底（kill switch）**：前端工作台 / 交易页顶部红色「紧急停止」按钮（`POST /api/accounts/<id>/panic/`）。默认真实执行——撤销该账户全部未成交委托 + 市价清掉全部可用持仓 + 关闭自动交易，并推送告警。演练预览用 `?dry_run=true`。守护进程 `run_daemon` 另含自愈：交易前检测券商连接，断线/异常即暂停并累计失败，达 `--max-failures`（默认 3）次永久关闭该账户自动交易，避免失控报单。
+
 ---
 
 ## 8. 已知约束 / 注意事项

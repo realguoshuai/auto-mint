@@ -24,6 +24,7 @@ from trading.exits import manage_positions
 from trading.reconcile import reconcile_account
 from trading.models import Account
 from trading.notifications import notify
+from trading.broker import get_broker
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +80,8 @@ class Command(BaseCommand):
         parser.add_argument('--tick', type=int, default=5, help='主循环休眠秒数')
         parser.add_argument('--dry-run', dest='dry_run', action='store_true', default=None,
                             help='演练模式（覆盖 settings）：实盘不真正报单/卖出，仅风控预演+通知')
+        parser.add_argument('--max-failures', type=int, default=3,
+                            help='连续失败(断线/异常)达此次数则永久关闭该账户自动交易，需人工排查后重开（默认3）')
 
     def _install_signal_handlers(self):
         self._stop = False
@@ -92,12 +95,33 @@ class Command(BaseCommand):
             except (ValueError, OSError):
                 pass
 
+    def _broker_health(self, account):
+        """返回 (broker, connected, reason)。实盘断开时 connected=False。"""
+        try:
+            broker = get_broker(account_id=account.account_id, broker_type=account.broker)
+            status_fn = getattr(broker, 'connection_status', None)
+            if callable(status_fn):
+                cs = status_fn()
+                return broker, cs.get('connected', True), cs.get('reason')
+            return broker, True, None
+        except Exception as e:
+            return None, False, str(e)
+
+    def _maybe_alert(self, alerted, acc, title, msg, level='error', cooldown=300):
+        """节流告警：同一账户同一类问题 5 分钟内只推一次，避免刷屏。"""
+        now = time.time()
+        key = f'{acc.account_id}:{title}'
+        if now - alerted.get(key, 0) >= cooldown:
+            notify(title, msg, level=level, account=acc.account_id)
+            alerted[key] = now
+
     def handle(self, *args, **opts):
         if opts['account']:
-            accounts = list(Account.objects.filter(account_id=opts['account']))
+            acc_filter = Account.objects.filter(account_id=opts['account'])
         else:
-            accounts = list(Account.objects.filter(auto_execute=True, is_active=True))
-        if not accounts:
+            acc_filter = Account.objects.filter(auto_execute=True, is_active=True)
+        init_accounts = list(acc_filter)
+        if not init_accounts:
             self.stdout.write(self.style.WARNING('无开启自动交易的账户，守护进程无事可做。'))
             return
 
@@ -112,6 +136,7 @@ class Command(BaseCommand):
         tick = max(1, opts['tick'])
         trade_interval = max(tick, opts['trade_interval'])
         monitor_interval = max(tick, opts['monitor_interval'])
+        max_failures = max(1, opts['max_failures'])
         side = opts['side']
         # 演练模式：命令行 --dry-run 优先；否则取 settings.AUTO_MINT_DRY_RUN（默认开启，保护实盘）
         from django.conf import settings as _settings
@@ -119,31 +144,60 @@ class Command(BaseCommand):
         do_reconcile = not opts['no_reconcile']
 
         mode = '演练(DRY-RUN, 实盘不报单)' if dry_run else '实盘(真钱)'
-        notify('守护进程启动', f'监控 {len(accounts)} 个账户，模式={mode}，交易轮 {trade_interval}s / 风控轮 {monitor_interval}s',
+        notify('守护进程启动', f'模式={mode}，交易轮 {trade_interval}s / 风控轮 {monitor_interval}s，连续失败阈值={max_failures}',
                level='info', account=None)
         self.stdout.write(self.style.SUCCESS(
-            f'守护进程启动：{len(accounts)} 个账户，模式={mode}，交易轮 {trade_interval}s / 风控轮 {monitor_interval}s'))
+            f'守护进程启动：模式={mode}，交易轮 {trade_interval}s / 风控轮 {monitor_interval}s'))
 
         reconcile_done_date = None
-        last_trade = last_monitor = 0.0
+        last_trade = {}
+        last_monitor = {}
+        fail_count = {}
+        alerted = {}
         try:
             while not self._stop:
                 now = time.time()
                 today = timezone.localdate()
 
-                if now - last_trade >= trade_interval:
-                    for acc in accounts:
+                # 每轮重新取账户：panic / 手动关闭 auto_execute 后立即生效（不再自动报单）
+                accounts = list(acc_filter)
+                for acc in accounts:
+                    if not acc.auto_execute:
+                        continue
+                    broker, connected, reason = self._broker_health(acc)
+                    if not connected:
+                        # 断线即停：跳过本轮，节流告警，累计失败
+                        self._maybe_alert(alerted, acc, '券商连接断开',
+                                          f'{acc.name}：{reason or "未连接"}，已暂停自动交易（恢复后自动续跑）', level='error')
+                        fail_count[acc.account_id] = fail_count.get(acc.account_id, 0) + 1
+                        # 断线达阈值：永久关闭该账户自动交易，需人工排查后重开
+                        if fail_count[acc.account_id] >= max_failures:
+                            acc.auto_execute = False
+                            acc.save(update_fields=['auto_execute'])
+                            notify('自动交易已停止', f'{acc.name} 连续 {max_failures} 次连接失败，已关闭自动交易', level='error', account=acc.account_id)
+                            self.stdout.write(self.style.ERROR(f'[{acc.name}] 连续连接失败达阈值，已关闭自动交易'))
+                        continue
+
+                    # —— 交易轮 ——
+                    if now - last_trade.get(acc.account_id, 0) >= trade_interval:
                         try:
                             executed, synced = run_trade_cycle(acc, side, dry_run=dry_run)
+                            fail_count[acc.account_id] = 0
                             if executed or synced:
                                 self.stdout.write(f'[{acc.name}] 交易轮：执行 {executed} 笔 / 同步 {synced}')
                         except Exception as e:
                             logger.exception('交易轮异常 account=%s', acc.account_id)
-                            notify('守护进程异常(交易轮)', f'{acc.name}: {e}', level='error', account=acc.account_id)
-                    last_trade = now
+                            self._maybe_alert(alerted, acc, '交易轮异常', f'{acc.name}: {e}', level='error')
+                            fail_count[acc.account_id] = fail_count.get(acc.account_id, 0) + 1
+                            if fail_count[acc.account_id] >= max_failures:
+                                acc.auto_execute = False
+                                acc.save(update_fields=['auto_execute'])
+                                notify('自动交易已停止', f'{acc.name} 连续 {max_failures} 次失败，已关闭自动交易（请排查后手动重开）', level='error', account=acc.account_id)
+                                self.stdout.write(self.style.ERROR(f'[{acc.name}] 连续失败达阈值，已关闭自动交易'))
+                        last_trade[acc.account_id] = now
 
-                if now - last_monitor >= monitor_interval:
-                    for acc in accounts:
+                    # —— 风控轮 ——
+                    if now - last_monitor.get(acc.account_id, 0) >= monitor_interval:
                         try:
                             results = manage_positions(account_id=acc.account_id,
                                                        dry_run=dry_run and acc.broker != 'mock')
@@ -158,15 +212,17 @@ class Command(BaseCommand):
                                         logger.error('风控轮错误 account=%s: %s', aacc, a['error'])
                         except Exception as e:
                             logger.exception('风控轮异常 account=%s', acc.account_id)
-                            notify('守护进程异常(风控轮)', f'{acc.name}: {e}', level='error', account=acc.account_id)
-                    last_monitor = now
+                            self._maybe_alert(alerted, acc, '风控轮异常', f'{acc.name}: {e}', level='error')
+                        last_monitor[acc.account_id] = now
 
-                # 日终对账：交易日 15:00 后，且当日尚未对账
+                # 日终对账：交易日 15:00 后，且当日尚未对账（仅对仍开启 auto_execute 的账户）
                 if do_reconcile:
                     now_local = timezone.localtime()
                     after_close = now_local.hour >= 15 and now_local.weekday() < 5
                     if after_close and reconcile_done_date != today:
                         for acc in accounts:
+                            if not acc.auto_execute:
+                                continue
                             try:
                                 r = reconcile_account(acc)
                                 self.stdout.write(self.style.SUCCESS(

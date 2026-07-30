@@ -66,11 +66,17 @@ npm run dev
 - **切真钱**：确认演练无误后，设 `AUTO_MINT_DRY_RUN=0` 并关闭前端「演练模式」开关，再启动守护进程 / `auto_trade`。
 - 平安证券等 QMT 券商接入与演练细节，见 `docs/qmt-setup.md` 第 7 节。
 
+### 紧急停止（kill switch）+ 守护进程自愈
+真钱交易的最后保险，两层兜底：
+
+- **一键紧急停止**：前端工作台 / 交易页顶部的红色「紧急停止」按钮（或 `POST /api/accounts/<id>/panic/`）。默认**真实执行**（不受演练开关影响，点了就真撤真平）：撤销该账户全部未成交委托 + 市价清掉全部可用持仓 + 关闭自动交易，并推送告警。想先看影响范围可传 `?dry_run=true` 仅预览。
+- **守护进程自愈**：`run_daemon` 每轮重新读取账户状态，并**交易前检测券商连接**；断线 / 交易轮异常时立即暂停该账户自动交易、节流推送告警、累计失败计数；连续失败达 `--max-failures`（默认 3）次则**永久关闭该账户自动交易**（需人工排查后重开），避免失控报单。恢复连接后自动续跑。
+
 ## 管理命令一览
 | 命令 | 作用 |
 |---|---|
 | `auto_trade` | 扫描信号并自动下单（支持 `--loop` 守护、`--dry-run` 演练） |
-| `run_daemon` | 无人值守守护进程：自动交易 + 风控离场 + 日终对账 一体化常驻循环（支持 `--dry-run` / `--account` / `--side` / `--trade-interval` / `--monitor-interval` / `--no-reconcile`） |
+| `run_daemon` | 无人值守守护进程：自动交易 + 风控离场 + 日终对账 一体化常驻循环（支持 `--dry-run` / `--account` / `--side` / `--trade-interval` / `--monitor-interval` / `--no-reconcile` / `--max-failures` 连续失败阈值）。交易前检测券商连接，断线/异常即暂停并累计失败，达阈值永久关闭该账户自动交易 |
 | `sync_orders` | 回查券商成交，更新 `Order` 状态机与 `Trade` |
 | `reconcile` | 日终对账，券商持仓 / 资金回写数据库 |
 

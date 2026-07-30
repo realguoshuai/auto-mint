@@ -14,6 +14,7 @@ from .reconcile import reconcile_account
 from .order_sync import sync_order_status
 from .risk import is_near_market_close
 from .utils import resolve_dry_run
+from .notifications import notify
 from data.models import Stock
 from strategy.models import Signal
 from strategy.scanner import scan_all
@@ -196,6 +197,77 @@ class AccountViewSet(viewsets.ModelViewSet):
         account = self.get_object()
         reset_broker(account.account_id)
         return Response({'message': '账户已重置'})
+
+    @action(detail=True, methods=['post'])
+    def panic(self, request, pk=None):
+        """紧急停止（kill switch）：撤销该账户全部未成交委托 + 市价清掉全部可用持仓 + 关闭自动交易。
+
+        这是真钱交易的最后保险。默认 REAL（**不受 AUTO_MINT_DRY_RUN 影响**，点了就真撤真平），
+        仅当显式传 ?dry_run=true 时只预览不执行，方便先看看会动哪些单/仓。
+        """
+        account = self.get_object()
+        dry_run = bool(request.data.get('dry_run', False))
+
+        broker = get_broker(account_id=account.account_id, broker_type=account.broker)
+        # 1) 未成交委托
+        open_orders = Order.objects.filter(
+            account=account, status__in=['pending', 'submitted', 'partial_filled']
+        )
+        # 2) 可用持仓（读取券商真实持仓，与下单动作同源）
+        try:
+            info = broker.get_account_info()
+            positions = info.get('positions', []) or []
+        except Exception as e:
+            logger.warning('紧急停止读取持仓失败 account=%s: %s', account.account_id, e)
+            positions = []
+        closable = [p for p in positions
+                    if int(p.get('available_quantity', p.get('quantity', 0) or 0) or 0) > 0]
+
+        if dry_run:
+            return Response({
+                'code': 200, 'dry_run': True, 'message': '演练预览：以下将被撤销/平仓',
+                'open_orders': [{'id': o.id, 'stock_code': o.stock.code, 'status': o.status} for o in open_orders],
+                'closable_positions': [{'stock_code': p.get('stock_code'),
+                                       'available': p.get('available_quantity')} for p in closable],
+            })
+
+        # —— 真实执行 ——
+        cancelled = 0
+        for o in open_orders:
+            try:
+                broker.cancel_order(o.order_id)
+            except Exception as e:
+                logger.warning('紧急撤单失败 %s: %s', o.order_id, e)
+            o.status = 'cancelled'
+            o.save(update_fields=['status'])
+            cancelled += 1
+
+        close_results = []
+        closed = 0
+        for p in closable:
+            code = p.get('stock_code')
+            ok, msg, oid = close_position(account, code)
+            close_results.append({'stock_code': code, 'ok': ok, 'message': msg, 'order_id': oid})
+            if ok:
+                closed += 1
+
+        # 关闭自动交易，避免守护进程继续报单
+        was_auto = account.auto_execute
+        if was_auto:
+            account.auto_execute = False
+            account.save(update_fields=['auto_execute'])
+
+        notify('紧急停止已触发',
+               f'{account.name}：撤销 {cancelled} 笔委托，平仓 {closed} 个标的，自动交易已关闭',
+               level='error', account=account.account_id)
+        return Response({
+            'code': 200,
+            'message': f'紧急停止执行完毕：撤销 {cancelled} 笔 / 平仓 {closed} 个',
+            'auto_execute_disabled': was_auto,
+            'cancelled': cancelled,
+            'closed': closed,
+            'close_results': close_results,
+        })
 
 
 class OrderViewSet(viewsets.ModelViewSet):

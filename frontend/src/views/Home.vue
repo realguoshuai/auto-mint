@@ -33,6 +33,9 @@
         <el-button size="small" type="success" :loading="autoTrading" @click="runAutoTrade">
           <el-icon><VideoPlay /></el-icon> 自动执行
         </el-button>
+        <el-button size="small" type="danger" :loading="panicking" @click="panicStop">
+          <el-icon><SwitchButton /></el-icon> 紧急停止
+        </el-button>
         <el-button size="small" :loading="reconciling" @click="runReconcile">
           <el-icon><DataLine /></el-icon> 日终对账
         </el-button>
@@ -307,6 +310,7 @@ const autoExec = ref(false)
 const savingAuto = ref(false)
 const autoTrading = ref(false)
 const reconciling = ref(false)
+const panicking = ref(false)
 const dryRun = ref(true)   // 演练模式默认开：手动/自动下单只模拟不报单，接真券商初期更安全
 const autoDialog = reactive({ visible: false, max_daily_trades: 0, max_positions: 5 })
 
@@ -461,6 +465,29 @@ async function checkExit() {
     ElMessage.error(e?.response?.data?.message || '检查失败')
   } finally {
     checking.value = false
+  }
+}
+
+async function panicStop() {
+  if (!accountId.value) return
+  try {
+    await ElMessageBox.confirm(
+      '⚠️ 紧急停止（kill switch）将执行：\n1. 撤销该账户全部未成交委托\n2. 市价清掉全部可用持仓\n3. 关闭自动交易\n\n此操作会真实报单（花真钱），确定执行？',
+      '紧急停止',
+      { type: 'warning', confirmButtonText: '确认紧急停止', cancelButtonText: '取消' }
+    )
+  } catch (e) {
+    return  // 用户取消
+  }
+  panicking.value = true
+  try {
+    const res = await api.post(`/accounts/${accountId.value}/panic/`)
+    ElMessage.success(res.message || '紧急停止执行完毕')
+    await Promise.all([loadSummary(), syncAutoFromAccount()])
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.message || '紧急停止失败')
+  } finally {
+    panicking.value = false
   }
 }
 
