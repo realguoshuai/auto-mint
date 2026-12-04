@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 
 
 class BacktestEngine:
-    """回测引擎（成交逻辑与实盘组合级风控对齐）"""
+    """回测引擎（成交逻辑与实盘组合级风控对齐，默认次根K线开盘成交以杜绝未来函数）"""
 
     def __init__(self, strategy_type, params=None, initial_capital=100000,
                  commission_rate=0.0003, slippage_rate=0.001, risk_config=None,
@@ -31,6 +31,9 @@ class BacktestEngine:
         self.max_daily_loss_pct = rc.get('max_daily_loss_pct', 0.0)  # 日亏损熔断%，0=不熔断
         self.enforce_t1 = rc.get('enforce_t1', True)  # T+1：当日买入不可当日卖
         self.block_suspended = rc.get('block_suspended', True)  # 停牌/ST/退市过滤
+        self.stop_loss_pct = rc.get('stop_loss_pct', 10.0)  # 固定止损%，None/<=0 关闭
+        self.take_profit_pct = rc.get('take_profit_pct', None)  # 固定止盈%，None/<=0 关闭
+        self.execution_mode = rc.get('execution_mode', 'next_open')  # next_open | current_close
         self.cash = initial_capital
         self.positions = {}
         self.trades = []
@@ -41,13 +44,24 @@ class BacktestEngine:
         self._last_date = None
         self.day_start_equity = initial_capital
 
-    def run(self, df):
-        """运行回测"""
+    def run(self, df, benchmark_df=None):
+        """运行回测（支持单标的与多标的共享资金池，按唯一时间轴推进）。"""
         if df is None or len(df) < 30:
             return None
 
-        df = df.sort_values('timestamp').reset_index(drop=True)
-        signals = self.strategy.generate_signals(df)
+        df = df.copy()
+        if 'stock_code' not in df.columns:
+            df['stock_code'] = '000000'
+        df = df.sort_values(['timestamp', 'stock_code']).reset_index(drop=True)
+
+        # 按标的独立计算策略信号，严防多股 K 线混算技术指标
+        signals_by_key = defaultdict(list)
+        for code, sub_df in df.groupby('stock_code', sort=False):
+            sub_df = sub_df.sort_values('timestamp').reset_index(drop=True)
+            for sig in self.strategy.generate_signals(sub_df):
+                sig_copy = dict(sig)
+                sig_copy['stock_code'] = code
+                signals_by_key[(sig_copy['timestamp'], code)].append(sig_copy)
 
         self.cash = self.initial_capital
         self.positions = {}
@@ -59,11 +73,16 @@ class BacktestEngine:
         self._last_date = None
         self.day_start_equity = self.initial_capital
 
-        # 按时间顺序处理每个K线
-        for i in range(len(df)):
-            row = df.iloc[i]
-            timestamp = row['timestamp']
-            # T+1 解冻 + 当日权益基准（用于日亏损熔断）
+        # 按唯一时间戳组织行情切片，确保资金曲线时间戳唯一
+        bars_by_ts = defaultdict(dict)
+        for row_dict in df.to_dict('records'):
+            bars_by_ts[row_dict['timestamp']][row_dict['stock_code']] = row_dict
+        timestamps = sorted(bars_by_ts.keys())
+
+        pending_orders = defaultdict(list)  # {stock_code: [signal, ...]}
+        peak_equity = self.initial_capital
+
+        for timestamp in timestamps:
             row_date = timestamp.date() if hasattr(timestamp, 'date') else None
             if row_date != self._last_date:
                 self._last_date = row_date
@@ -74,50 +93,60 @@ class BacktestEngine:
                     if pos.get('frozen', 0) > 0 and pos.get('buy_date') != row_date:
                         pos['available'] = pos.get('available', 0) + pos['frozen']
                         pos['frozen'] = 0
-            close = float(row['close'])
-            high = float(row.get('high', close))
-            low = float(row.get('low', close))
 
-            # 更新持仓市值
-            for code in self.positions:
-                pos = self.positions[code]
-                pos['current_price'] = close
-                pos['market_value'] = pos['quantity'] * close
-                pos['unrealized_pnl'] = pos['market_value'] - pos['quantity'] * pos['avg_cost']
+            step_bars = bars_by_ts[timestamp]
 
-            # 检查止损
-            self._check_stop_loss(row)
+            # 1) 执行上一根 K 线排队的待成交信号（次根开盘价 + 滑点，杜绝未来函数）
+            if self.execution_mode == 'next_open':
+                for code, row in step_bars.items():
+                    queued = pending_orders.pop(code, [])
+                    for sig in queued:
+                        open_px = float(row.get('open', row['close']))
+                        self._execute_signal(sig, row, base_price=open_px)
 
-            # 检查当前时间是否有信号
-            current_signals = [s for s in signals if s['timestamp'] == timestamp]
-            for signal in current_signals:
-                self._execute_signal(signal, row)
+            # 2) 更新当前有行情的持仓市值
+            for code, row in step_bars.items():
+                if code in self.positions:
+                    close = float(row['close'])
+                    pos = self.positions[code]
+                    pos['current_price'] = close
+                    pos['market_value'] = pos['quantity'] * close
+                    pos['unrealized_pnl'] = pos['market_value'] - pos['quantity'] * pos['avg_cost']
 
-            # 记录资金曲线
-            total_value = self.cash
-            for pos in self.positions.values():
-                total_value += pos['market_value']
+            # 3) 检查止损 / 止盈
+            self._check_exits(step_bars)
+
+            # 4) 收集本根 K 线新产生的信号
+            for code, row in step_bars.items():
+                for sig in signals_by_key.get((timestamp, code), ()):
+                    if self.execution_mode == 'next_open':
+                        pending_orders[code].append(sig)
+                    else:
+                        self._execute_signal(sig, row, base_price=float(sig.get('price', row['close'])))
+
+            # 5) 记录组合资金曲线与实时回撤
+            total_value = self._equity()
+            if total_value > peak_equity:
+                peak_equity = total_value
+            dd_pct = ((peak_equity - total_value) / peak_equity * 100) if peak_equity > 0 else 0.0
             self.equity_curve.append({
                 'timestamp': timestamp,
                 'equity': total_value,
                 'cash': self.cash,
                 'market_value': total_value - self.cash,
-                'drawdown': 0,
+                'drawdown': round(dd_pct, 4),
             })
 
         if not self.equity_curve or not self.trades:
             return None
 
-        # 计算统计指标
-        result = self._calculate_statistics()
-        return result
+        return self._calculate_statistics(benchmark_df=benchmark_df)
 
-    def _execute_signal(self, signal, row):
+    def _execute_signal(self, signal, row, base_price=None):
         """执行交易信号"""
-        close = float(row['close'])
-        signal_price = signal['price']
-        price = signal_price * (1 + self.slippage_rate if signal['type'] == 'buy'
-                                else 1 - self.slippage_rate)
+        px_base = float(base_price if base_price is not None else signal['price'])
+        price = px_base * (1 + self.slippage_rate if signal['type'] == 'buy'
+                           else 1 - self.slippage_rate)
 
         if signal['type'] == 'buy':
             self._buy(signal, price, row)
@@ -152,6 +181,10 @@ class BacktestEngine:
             return
 
         max_cost = self.cash * 0.95
+        if self.max_position_pct < 100:
+            equity = self._equity()
+            if equity > 0:
+                max_cost = min(max_cost, equity * (self.max_position_pct / 100.0))
         quantity = int(max_cost / price / 100) * 100
         if quantity < 100:
             return
@@ -169,14 +202,6 @@ class BacktestEngine:
             commission = max(amount * self.commission_rate, 5)
             transfer_fee = amount * self.transfer_fee_rate
             total_cost = amount + commission + transfer_fee
-
-        # 单票仓位上限%（组合约束）
-        if self.max_position_pct < 100:
-            equity = self._equity() + amount
-            pct = (amount / equity * 100) if equity > 0 else 0
-            if pct > self.max_position_pct:
-                logger.info(f"买入拦截(单票仓位 {pct:.1f}% > {self.max_position_pct}%): {stock_code}")
-                return
 
         self.cash -= total_cost
         # T+1：当日买入进入冻结，次日解冻为可用
@@ -284,21 +309,91 @@ class BacktestEngine:
         loss = (base - self._equity()) / base
         return loss >= self.max_daily_loss_pct / 100
 
-    def _check_stop_loss(self, row):
-        """检查止损"""
+    def _check_exits(self, step_bars):
+        """按配置的止损 / 止盈比例检查持仓离场。"""
         for code in list(self.positions.keys()):
+            row = step_bars.get(code)
+            if row is None:
+                continue
             pos = self.positions[code]
-            loss_pct = (pos['current_price'] - pos['avg_cost']) / pos['avg_cost']
-            # 止损 -10%
-            if loss_pct < -0.10:
-                logger.info(f"止损触发: {code}, 亏损: {loss_pct * 100:.2f}%")
+            if pos['avg_cost'] <= 0:
+                continue
+            pnl_pct = (pos['current_price'] - pos['avg_cost']) / pos['avg_cost'] * 100
+            triggered = None
+            if self.stop_loss_pct and self.stop_loss_pct > 0 and pnl_pct <= -float(self.stop_loss_pct):
+                triggered = f'止损 {pnl_pct:.2f}%'
+            elif self.take_profit_pct and self.take_profit_pct > 0 and pnl_pct >= float(self.take_profit_pct):
+                triggered = f'止盈 {pnl_pct:.2f}%'
+            if triggered:
+                logger.info(f"风控离场触发({triggered}): {code}")
                 self._sell({
                     'type': 'sell',
                     'price': pos['current_price'],
                     'strength': 100,
-                }, pos['current_price'] * 0.99, row)
+                }, pos['current_price'] * (1 - self.slippage_rate), row)
 
-    def _calculate_statistics(self):
+    @staticmethod
+    def _infer_bars_per_year(equity_curve):
+        """根据资金曲线采样间隔自适应年化周期数（日线=252，分钟线=252*240等）。"""
+        if len(equity_curve) < 2:
+            return 252
+        deltas = []
+        for idx in range(1, min(len(equity_curve), 200)):
+            t0 = equity_curve[idx - 1]['timestamp']
+            t1 = equity_curve[idx]['timestamp']
+            if hasattr(t0, 'to_pydatetime'):
+                t0 = t0.to_pydatetime()
+                t1 = t1.to_pydatetime()
+            if isinstance(t0, datetime) and isinstance(t1, datetime):
+                sec = (t1 - t0).total_seconds()
+                if sec > 0:
+                    deltas.append(sec)
+        if not deltas:
+            return 252
+        median_sec = float(np.median(deltas))
+        if median_sec >= 20 * 3600:
+            return 252
+        if median_sec >= 3000:
+            return 252 * 4
+        if median_sec >= 1500:
+            return 252 * 8
+        if median_sec >= 600:
+            return 252 * 16
+        if median_sec >= 240:
+            return 252 * 48
+        return 252 * 240
+
+    def _compute_benchmark_metrics(self, benchmark_df, strat_returns, annual_return, days):
+        """对齐基准行情，计算基准收益、超额收益、Alpha 与 Beta。"""
+        if benchmark_df is None or len(benchmark_df) < 2 or not self.equity_curve:
+            return {}
+        bdf = benchmark_df[['timestamp', 'close']].copy().sort_values('timestamp')
+        eq_ts = pd.DataFrame({'timestamp': [e['timestamp'] for e in self.equity_curve]})
+        merged = pd.merge_asof(eq_ts, bdf, on='timestamp', direction='backward').dropna(subset=['close'])
+        if len(merged) < 2:
+            return {}
+        bench_closes = merged['close'].astype(float).values
+        if bench_closes[0] <= 0:
+            return {}
+        bench_total_ret = (bench_closes[-1] - bench_closes[0]) / bench_closes[0]
+        bench_annual_ret = (1 + bench_total_ret) ** (365 / (days or 1)) - 1
+        bench_returns = pd.Series(bench_closes).pct_change().dropna()
+        aligned = pd.concat([strat_returns.reset_index(drop=True), bench_returns.reset_index(drop=True)], axis=1).dropna()
+        beta = 0.0
+        if len(aligned) > 1:
+            var_b = float(aligned.iloc[:, 1].var())
+            if var_b > 0:
+                cov = float(aligned.iloc[:, 0].cov(aligned.iloc[:, 1]))
+                beta = cov / var_b
+        alpha = annual_return - beta * bench_annual_ret
+        return {
+            'benchmark_return': round(bench_total_ret * 100, 4),
+            'excess_return': round(((self.equity_curve[-1]['equity'] - self.initial_capital) / self.initial_capital - bench_total_ret) * 100, 4),
+            'alpha': round(alpha * 100, 4),
+            'beta': round(beta, 4),
+        }
+
+    def _calculate_statistics(self, benchmark_df=None):
         """计算回测统计指标"""
         final_value = self.equity_curve[-1]['equity']
         total_return = (final_value - self.initial_capital) / self.initial_capital
@@ -313,99 +408,122 @@ class BacktestEngine:
         annual_return = (1 + total_return) ** (365 / days) - 1
 
         # 最大回撤
-        equity_values = [e['equity'] for e in self.equity_curve]
-        peak = equity_values[0]
-        max_drawdown = 0
-        for v in equity_values:
-            if v > peak:
-                peak = v
-            dd = (peak - v) / peak
-            if dd > max_drawdown:
-                max_drawdown = dd
+        max_drawdown = max((e.get('drawdown', 0) for e in self.equity_curve), default=0) / 100.0
 
-        # 夏普比率
+        # 夏普比率（按K线周期自适应年化因子）
+        equity_values = [e['equity'] for e in self.equity_curve]
         returns = pd.Series(equity_values).pct_change().dropna()
+        periods_per_year = self._infer_bars_per_year(self.equity_curve)
         sharpe = 0
         if len(returns) > 1 and returns.std() > 0:
-            sharpe = (returns.mean() / returns.std()) * np.sqrt(252 * 240)  # 分钟级
+            sharpe = (returns.mean() / returns.std()) * np.sqrt(periods_per_year)
 
-        # 胜率
-        win_trades = [t for t in self.trades if t.get('profit_loss', 0) > 0]
-        win_rate = len(win_trades) / len(self.trades) if self.trades else 0
+        # Sortino / Calmar 比率
+        downside = returns[returns < 0]
+        sortino = 0
+        if len(downside) > 1 and downside.std() > 0:
+            sortino = (returns.mean() / downside.std()) * np.sqrt(periods_per_year)
+        calmar = (annual_return / max_drawdown) if max_drawdown > 0 else 0
 
-        # 盈亏比
-        profits = [t['profit_loss'] for t in self.trades if t.get('profit_loss', 0) > 0]
-        losses = [t['profit_loss'] for t in self.trades if t.get('profit_loss', 0) < 0]
+        # 胜率与盈亏比（仅统计卖出平仓单，不被买单稀释）
+        sell_trades = [t for t in self.trades if t['direction'] == 'sell']
+        win_trades = [t for t in sell_trades if t.get('profit_loss', 0) > 0]
+        total_trades = len(sell_trades)
+        win_rate = len(win_trades) / total_trades if total_trades > 0 else 0
+
+        profits = [t['profit_loss'] for t in sell_trades if t.get('profit_loss', 0) > 0]
+        losses = [t['profit_loss'] for t in sell_trades if t.get('profit_loss', 0) < 0]
         avg_profit = np.mean(profits) if profits else 0
-        avg_loss = abs(np.mean(losses)) if losses else 1
-        profit_loss_ratio = avg_profit / avg_loss if avg_loss > 0 else 0
-        total_trades = len([t for t in self.trades if t['direction'] == 'sell'])
+        avg_loss = abs(np.mean(losses)) if losses else 0
+        profit_loss_ratio = (avg_profit / avg_loss) if avg_loss > 0 else 0
 
-        return {
+        stats = {
             'initial_capital': self.initial_capital,
             'final_capital': round(final_value, 2),
             'total_return': round(total_return * 100, 4),
             'annual_return': round(annual_return * 100, 4),
-            'sharpe_ratio': round(sharpe, 4),
+            'sharpe_ratio': round(float(sharpe), 4),
+            'sortino_ratio': round(float(sortino), 4),
+            'calmar_ratio': round(float(calmar), 4),
             'max_drawdown': round(max_drawdown * 100, 4),
             'win_rate': round(win_rate * 100, 4),
-            'profit_loss_ratio': round(profit_loss_ratio, 4),
+            'profit_loss_ratio': round(float(profit_loss_ratio), 4),
             'total_trades': total_trades,
             'total_buys': len([t for t in self.trades if t['direction'] == 'buy']),
-            'total_sells': len([t for t in self.trades if t['direction'] == 'sell']),
+            'total_sells': total_trades,
+            'total_commission': round(float(self.total_commission), 2),
+            'total_stamp_duty': round(float(self.total_stamp_duty), 2),
+            'total_transfer': round(float(self.total_transfer), 2),
             'trades': self.trades,
             'equity_curve': self.equity_curve,
         }
+        stats.update(self._compute_benchmark_metrics(benchmark_df, returns, annual_return, days))
+        return stats
 
 
 class MultiStockBacktest:
-    """多股票回测"""
+    """多股票共享资金池组合回测"""
 
     def __init__(self, initial_capital=100000):
         self.initial_capital = initial_capital
 
     def run(self, strategy_type, data_dict, params=None, risk_config=None,
             commission_rate=0.0003, slippage_rate=0.001,
-            stamp_duty_rate=0.0005, transfer_fee_rate=0.0001):
-        """对多只股票分别运行回测后汇总（风控/费率参数对齐实盘并透传）"""
-        results = []
-        for stock_code, df in data_dict.items():
-            engine = BacktestEngine(
-                strategy_type, params, self.initial_capital,
-                commission_rate=commission_rate, slippage_rate=slippage_rate,
-                risk_config=risk_config, stamp_duty_rate=stamp_duty_rate,
-                transfer_fee_rate=transfer_fee_rate,
-            )
-            result = engine.run(df)
-            if result:
-                result['stock_code'] = stock_code
-                results.append(result)
-
-        if not results:
+            stamp_duty_rate=0.0005, transfer_fee_rate=0.0001, benchmark_df=None):
+        """将多只股票合并到共享资金池运行组合回测，同时产出分标的归因汇总。"""
+        frames = []
+        for stock_code, df in (data_dict or {}).items():
+            if df is None or len(df) == 0:
+                continue
+            sub = df.copy()
+            sub['stock_code'] = stock_code
+            frames.append(sub)
+        if not frames:
             return None
 
-        # 汇总
-        total_initial = sum(r['initial_capital'] for r in results)
-        total_final = sum(r['final_capital'] for r in results)
-        total_return = (total_final - total_initial) / total_initial
-        avg_sharpe = np.mean([r['sharpe_ratio'] for r in results])
-        avg_drawdown = np.mean([r['max_drawdown'] for r in results])
+        merged_df = pd.concat(frames, ignore_index=True)
+        rc = dict(risk_config or {})
+        if 'max_position_pct' not in rc and len(frames) > 1:
+            slots = min(len(frames), rc.get('max_positions', 20))
+            rc['max_position_pct'] = round(95.0 / max(1, slots), 2)
 
-        return {
-            'initial_capital': total_initial,
-            'final_capital': round(total_final, 2),
-            'total_return': round(total_return * 100, 4),
-            'sharpe_ratio': round(avg_sharpe, 4),
-            'max_drawdown': round(avg_drawdown, 4),
-            'stock_count': len(results),
-            'stock_results': results,
-        }
+        engine = BacktestEngine(
+            strategy_type, params, self.initial_capital,
+            commission_rate=commission_rate, slippage_rate=slippage_rate,
+            risk_config=rc, stamp_duty_rate=stamp_duty_rate,
+            transfer_fee_rate=transfer_fee_rate,
+        )
+        result = engine.run(merged_df, benchmark_df=benchmark_df)
+        if not result:
+            return None
+
+        # 分标的归因统计
+        by_stock = defaultdict(list)
+        for t in result['trades']:
+            by_stock[t['stock_code']].append(t)
+
+        stock_results = []
+        for code, tlist in sorted(by_stock.items()):
+            sells = [t for t in tlist if t['direction'] == 'sell']
+            wins = [t for t in sells if t.get('profit_loss', 0) > 0]
+            realized = sum(t.get('profit_loss', 0) for t in sells)
+            stock_results.append({
+                'stock_code': code,
+                'total_buys': len([t for t in tlist if t['direction'] == 'buy']),
+                'total_trades': len(sells),
+                'realized_pnl': round(float(realized), 2),
+                'win_rate': round(len(wins) / len(sells) * 100, 4) if sells else 0.0,
+            })
+
+        result['stock_count'] = len(frames)
+        result['stock_results'] = stock_results
+        return result
 
 
 def run_backtest(strategy_type, df, params=None, initial_capital=100000,
                  commission_rate=0.0003, slippage_rate=0.001, risk_config=None,
-                 stamp_duty_rate=0.0005, transfer_fee_rate=0.0001):
-    """便捷方法：运行回测（risk_config 传组合级风控；stamp_duty_rate/transfer_fee_rate 为费率参数）"""
+                 stamp_duty_rate=0.0005, transfer_fee_rate=0.0001, benchmark_df=None):
+    """便捷方法：运行回测（risk_config 传组合级风控；benchmark_df 可选基准曲线对比）"""
     engine = BacktestEngine(
         strategy_type=strategy_type,
         params=params,
@@ -416,7 +534,7 @@ def run_backtest(strategy_type, df, params=None, initial_capital=100000,
         stamp_duty_rate=stamp_duty_rate,
         transfer_fee_rate=transfer_fee_rate,
     )
-    return engine.run(df)
+    return engine.run(df, benchmark_df=benchmark_df)
 
 
 def grid_search(strategy_type, data, param_grid, base_params=None, metric='total_return',
@@ -489,4 +607,105 @@ def grid_search(strategy_type, data, param_grid, base_params=None, metric='total
         'valid_count': len(results),
         'results': results,
         'best': results[0] if results else None,
+    }
+
+
+def _slice_by_timestamps(data, start_ts, end_ts):
+    """按时间区间切片单标的 DataFrame 或多标的 dict。"""
+    if isinstance(data, dict):
+        out = {}
+        for code, df in data.items():
+            sub = df[(df['timestamp'] >= start_ts) & (df['timestamp'] <= end_ts)].reset_index(drop=True)
+            if len(sub) > 0:
+                out[code] = sub
+        return out
+    return data[(data['timestamp'] >= start_ts) & (data['timestamp'] <= end_ts)].reset_index(drop=True)
+
+
+def walk_forward_search(strategy_type, data, param_grid, base_params=None, metric='sharpe_ratio',
+                        n_splits=3, train_ratio=0.7, initial_capital=100000, max_combos=30,
+                        risk_config=None, commission_rate=0.0003, slippage_rate=0.001,
+                        stamp_duty_rate=0.0005, transfer_fee_rate=0.0001):
+    """Walk-Forward 样本内外滚动验证，防止网格寻优过拟合。
+
+    把时间轴切分为 n_splits 个滚动窗口，每折先在样本内（train）寻优，再用最优参数跑样本外（test）。
+    """
+    is_multistock = isinstance(data, dict)
+    if is_multistock:
+        all_ts = sorted({ts for df in data.values() for ts in df['timestamp'].tolist()})
+    else:
+        all_ts = sorted(data['timestamp'].unique().tolist())
+
+    total_bars = len(all_ts)
+    if total_bars < 60 or n_splits < 1:
+        return {'folds': [], 'valid_folds': 0, 'avg_oos_return': 0.0, 'avg_oos_sharpe': 0.0}
+
+    window_size = max(40, int(total_bars / (n_splits * (1 - train_ratio) + train_ratio)))
+    step = max(1, (total_bars - window_size) // max(1, n_splits - 1)) if n_splits > 1 else 0
+
+    folds = []
+    for idx in range(n_splits):
+        win_start = min(idx * step, max(0, total_bars - window_size))
+        win_end = min(total_bars - 1, win_start + window_size - 1)
+        split_pos = win_start + int((win_end - win_start + 1) * train_ratio)
+        if split_pos <= win_start + 20 or win_end - split_pos < 20:
+            continue
+
+        train_data = _slice_by_timestamps(data, all_ts[win_start], all_ts[split_pos - 1])
+        test_data = _slice_by_timestamps(data, all_ts[split_pos], all_ts[win_end])
+
+        gs = grid_search(
+            strategy_type, train_data, param_grid, base_params=base_params,
+            metric=metric, initial_capital=initial_capital, max_combos=max_combos,
+            risk_config=risk_config, commission_rate=commission_rate,
+            slippage_rate=slippage_rate, stamp_duty_rate=stamp_duty_rate,
+            transfer_fee_rate=transfer_fee_rate, verbose=False,
+        )
+        best = gs.get('best')
+        if not best:
+            continue
+
+        if is_multistock:
+            oos = MultiStockBacktest(initial_capital).run(
+                strategy_type, test_data, best['params'], risk_config=risk_config,
+                commission_rate=commission_rate, slippage_rate=slippage_rate,
+                stamp_duty_rate=stamp_duty_rate, transfer_fee_rate=transfer_fee_rate,
+            )
+        else:
+            oos = run_backtest(
+                strategy_type, test_data, params=best['params'],
+                initial_capital=initial_capital, risk_config=risk_config,
+                commission_rate=commission_rate, slippage_rate=slippage_rate,
+                stamp_duty_rate=stamp_duty_rate, transfer_fee_rate=transfer_fee_rate,
+            )
+        if not oos:
+            continue
+
+        folds.append({
+            'fold': idx + 1,
+            'train_start': all_ts[win_start],
+            'train_end': all_ts[split_pos - 1],
+            'test_start': all_ts[split_pos],
+            'test_end': all_ts[win_end],
+            'best_params': best['params'],
+            'in_sample_return': best['total_return'],
+            'in_sample_sharpe': best['sharpe_ratio'],
+            'out_of_sample_return': oos['total_return'],
+            'out_of_sample_sharpe': oos['sharpe_ratio'],
+            'out_of_sample_drawdown': oos['max_drawdown'],
+            'out_of_sample_trades': oos['total_trades'],
+        })
+
+    valid = len(folds)
+    avg_oos_ret = round(float(np.mean([f['out_of_sample_return'] for f in folds])), 4) if valid else 0.0
+    avg_oos_sharpe = round(float(np.mean([f['out_of_sample_sharpe'] for f in folds])), 4) if valid else 0.0
+    pos_folds = len([f for f in folds if f['out_of_sample_return'] > 0])
+    return {
+        'metric': metric,
+        'n_splits': n_splits,
+        'valid_folds': valid,
+        'oos_positive_folds': pos_folds,
+        'avg_oos_return': avg_oos_ret,
+        'avg_oos_sharpe': avg_oos_sharpe,
+        'folds': folds,
     }

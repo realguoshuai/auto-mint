@@ -12,9 +12,20 @@ https://docs.djangoproject.com/en/4.2/ref/settings/
 
 from pathlib import Path
 import os
+import sys
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
-BASE_DIR = Path(__file__).resolve().parent.parent
+if getattr(sys, 'frozen', False):
+    BASE_DIR = Path(getattr(sys, '_MEIPASS', Path(sys.executable).resolve().parent))
+    _exe_dir = Path(sys.executable).resolve().parent
+    _default_data_dir = (_exe_dir.parent / 'data') if _exe_dir.name.lower() == 'app' else (_exe_dir / 'data')
+else:
+    BASE_DIR = Path(__file__).resolve().parent.parent
+    _default_data_dir = BASE_DIR
+
+DATA_DIR = Path(os.environ.get('AUTO_MINT_DATA_DIR', str(_default_data_dir))).resolve()
+LOG_DIR = DATA_DIR / 'logs'
+FRONTEND_DIST_DIR = BASE_DIR / 'frontend' / 'dist'
 
 
 # Quick-start development settings - unsuitable for production
@@ -31,7 +42,7 @@ SECRET_KEY = os.environ.get(
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = True
 
-ALLOWED_HOSTS = []
+ALLOWED_HOSTS = ['localhost', '127.0.0.1', '*']
 
 
 # Application definition
@@ -92,7 +103,7 @@ WSGI_APPLICATION = 'backend.wsgi.application'
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.sqlite3',
-        'NAME': BASE_DIR / 'db.sqlite3',
+        'NAME': DATA_DIR / 'db.sqlite3',
     }
 }
 

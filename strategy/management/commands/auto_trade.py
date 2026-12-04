@@ -70,7 +70,7 @@ def run_trade_cycle(account, side='both', notifier=None, dry_run=False):
             if any(k in msg for k in ('风控', '上限', '亏损', '停牌', 'ST', '退市', '不足')):
                 send('下单被风控拦截', f'{sig.stock.code}（{sig.signal_type}）：{msg}', level='warning', account=account.account_id)
 
-    synced = sync_order_status(account)
+    synced = sync_order_status(account, dry_run=dry_run)
     return executed, synced
 
 

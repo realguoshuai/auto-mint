@@ -50,24 +50,29 @@ class Command(BaseCommand):
         else:
             self.stdout.write(self.style.SUCCESS(f'账户创建成功: {account_id} ({valid[broker]})'))
 
-        # 连接自检
-        self.stdout.write('正在连接自检...')
+        # 连接与认证自检
+        self.stdout.write('正在执行连接与认证自检...')
         b = get_broker(account_id, broker_type=broker)
         info = b.get_account_info()
+        cs = b.connection_status() if hasattr(b, 'connection_status') else {'connected': broker == 'mock'}
         if broker in QMT_BROKERS:
-            connected = getattr(b, '_connected', False)
-            if connected:
+            if cs.get('connected'):
                 self.stdout.write(self.style.SUCCESS(
-                    f"QMT 已连接 ✓ 总资产: {info['total_assets']:.2f}, "
-                    f"可用: {info['cash']:.2f}, 持仓: {len(info['positions'])} 只"))
+                    f"QMT 认证通过 ✓ 总资产: {info['total_assets']:.2f}, "
+                    f"可用资金: {info['available_cash']:.2f}, 持仓: {len(info['positions'])} 只"))
             else:
+                stage = cs.get('stage', 'unknown')
+                reason = cs.get('reason') or 'miniQMT 客户端未启动或未登录'
                 self.stdout.write(self.style.WARNING(
-                    'QMT 未连接（xt_trader 未安装或 miniQMT 客户端未启动）。\n'
-                    '账户记录已保存，装好客户端后重跑本命令即可自检。参考 docs/qmt-setup.md'))
+                    f'QMT 认证未通过（stage={stage}）：{reason}\n'
+                    '账户记录已保存，配置好 miniQMT 客户端并登录后重跑本命令即可自检。参考 docs/qmt-setup.md'))
         elif broker == 'mock':
             self.stdout.write(self.style.SUCCESS(
                 f"模拟账户就绪 ✓ 初始资金: {info['cash']:.2f}"))
         else:
-            self.stdout.write(self.style.WARNING(
-                f"账户已保存。当前查询结果: 总资产 {info['total_assets']:.2f}"
-                '（若为 0 表示客户端未连接）'))
+            if cs.get('connected'):
+                self.stdout.write(self.style.SUCCESS(
+                    f"券商已连接 ✓ 总资产: {info['total_assets']:.2f}"))
+            else:
+                self.stdout.write(self.style.WARNING(
+                    f"账户已保存但未连接：{cs.get('reason') or '请确认客户端已登录'}"))

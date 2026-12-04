@@ -8,28 +8,77 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-# 延迟导入 xt_trader：未安装 QMT 客户端时不影响 Django / MockBroker 启动
+# 延迟导入迅投官方 xtquant：未安装 QMT 客户端时不影响 Django / MockBroker 启动
 try:
-    from xt_trader import xt_trader
-    from xt_trader import xtconstant
-    _XTRADER_AVAILABLE = True
+    from xtquant.xttrader import XtQuantTrader
+    from xtquant.xttype import StockAccount
+    from xtquant import xtconstant
+    _XTQUANT_AVAILABLE = True
 except Exception:  # pragma: no cover - 未安装 QMT 客户端
-    _XTRADER_AVAILABLE = False
-    xt_trader = None
+    _XTQUANT_AVAILABLE = False
+    XtQuantTrader = None
+    StockAccount = None
     xtconstant = None
 
-# 模块级 QMT 连接缓存（xt_trader.connect 为进程级单例）
-_QMT_CONN = {'trader': None, 'path': None, 'session': None}
+# 模块级 QMT 连接缓存（XtQuantTrader 按 path + session_id 复用，并记录已订阅认证账户）
+_QMT_CONN = {'trader': None, 'path': None, 'session': None, 'subscribed': set()}
+
+
+def _to_qmt_code(stock_code):
+    """将 6 位证券代码转为迅投 QMT 标准格式（如 600519.SH / 000001.SZ）。"""
+    code = str(stock_code or '').strip().upper()
+    if '.' in code:
+        return code
+    code = code.zfill(6)
+    suffix = 'SH' if code.startswith(('6', '9', '5')) else 'SZ'
+    return f'{code}.{suffix}'
+
+
+def _from_qmt_code(qmt_code):
+    """将 QMT 代码（000001.SZ）还原为本地 6 位代码（000001）。"""
+    raw = str(qmt_code or '').strip()
+    if not raw:
+        return ''
+    return raw.split('.', 1)[0].zfill(6)
+
+
+def _reset_qmt_conn():
+    """清理失效的 QMT 连接缓存，便于断线重连。"""
+    trader = _QMT_CONN.get('trader')
+    if trader is not None:
+        stop_fn = getattr(trader, 'stop', None)
+        if callable(stop_fn):
+            try:
+                stop_fn()
+            except Exception:
+                pass
+    _QMT_CONN.update(trader=None, path=None, session=None, subscribed=set())
 
 
 def _get_qmt_trader(qmt_path, session_id):
-    """获取（或复用）已连接的 XtTrader 实例。"""
-    if _QMT_CONN['trader'] is not None and _QMT_CONN['path'] == qmt_path:
+    """获取（或复用）已启动且完成 connect 握手的 XtQuantTrader 实例。"""
+    session_id = int(session_id)
+    if (
+        _QMT_CONN['trader'] is not None
+        and _QMT_CONN['path'] == qmt_path
+        and _QMT_CONN['session'] == session_id
+    ):
         return _QMT_CONN['trader']
-    xt_trader.connect(qmt_path, session_id, 1)
-    trader = xt_trader.XtTrader()
-    trader.connect(qmt_path)
-    _QMT_CONN.update(trader=trader, path=qmt_path, session=session_id)
+
+    _reset_qmt_conn()
+    trader = XtQuantTrader(qmt_path, session_id)
+    trader.start()
+    ret = trader.connect()
+    if ret != 0:
+        stop_fn = getattr(trader, 'stop', None)
+        if callable(stop_fn):
+            try:
+                stop_fn()
+            except Exception:
+                pass
+        raise RuntimeError(f'connect() 返回错误码 {ret}（请检查 miniQMT 是否登录及 userdata_mini 路径/session_id）')
+
+    _QMT_CONN.update(trader=trader, path=qmt_path, session=session_id, subscribed=set())
     return trader
 
 
@@ -287,36 +336,75 @@ class MockBroker:
 
 
 class QmtBroker:
-    """迅投 miniQMT (xt_trader) 真实券商接口。
+    """迅投 miniQMT（xtquant）真实券商接口（支持平安/招商/华泰/银河等）。
 
-    与 MockBroker 保持相同方法签名，可直接替换。下单/撤单/查询均走券商客户端。
-    使用前需安装并启用 miniQMT（极简模式），并将客户端 Python 包加入环境，详见 docs/qmt-setup.md。
+    认证流程：XtQuantTrader(path, session_id) -> start() -> connect() -> subscribe(StockAccount) -> query_stock_asset()。
+    使用前需安装并登录券商 miniQMT（极简模式），并将客户端 bin.x64\\Lib\\site-packages 加入 PYTHONPATH。
     """
 
     def __init__(self, account_id, qmt_path=None, session_id=None):
         from django.conf import settings
         self.account_id = str(account_id)
-        self.qmt_path = qmt_path or getattr(settings, 'QMT_MINI_PATH', r'D:\国金QMT\userdata_mini')
-        self.session_id = session_id or getattr(settings, 'QMT_SESSION_ID', 111)
+        self.qmt_path = qmt_path or getattr(settings, 'QMT_MINI_PATH', r'D:\平安证券QMT\userdata_mini')
+        self.session_id = int(session_id if session_id is not None else getattr(settings, 'QMT_SESSION_ID', 111))
         self._connected = False
         self._trader = None
         self._account = None
         self.connection_error = None
-        if not _XTRADER_AVAILABLE:
-            logger.warning('xt_trader 未安装，QmtBroker(%s) 不可用', account_id)
+        self.auth_stage = 'uninitialized'
+        if not _XTQUANT_AVAILABLE:
+            logger.warning('xtquant 未安装，QmtBroker(%s) 不可用', account_id)
+            self.auth_stage = 'missing_sdk'
             self.connection_error = (
-                'xt_trader 未安装：请先安装并启用券商的 miniQMT（极简模式）客户端，'
-                '将其 bin.x64 目录加入后端 PYTHONPATH，并把 QMT_MINI_PATH 指向 userdata_mini 目录后重启后端'
+                'xtquant 未安装：请先安装并登录券商 miniQMT（极简模式）客户端，'
+                '将其 bin.x64\\Lib\\site-packages 加入 PYTHONPATH，并配置 QMT_MINI_PATH 与 QMT_SESSION_ID'
             )
             return
-        self._account = xt_trader.XtAccount(self.account_id, account_type=xtconstant.ACCOUNT_TYPE_STOCK)
+
+        self._account = StockAccount(self.account_id, 'STOCK')
+        self._authenticate()
+
+    def _authenticate(self):
+        """执行 miniQMT 握手、资金账号订阅与资产实查认证。"""
         try:
-            self._trader = _get_qmt_trader(self.qmt_path, self.session_id)
+            trader = _get_qmt_trader(self.qmt_path, self.session_id)
+            if self.account_id not in _QMT_CONN['subscribed']:
+                sub_ret = trader.subscribe(self._account)
+                if sub_ret != 0:
+                    self.auth_stage = 'subscribe_failed'
+                    self.connection_error = (
+                        f'资金账号订阅认证失败(code={sub_ret})：请确认 miniQMT 已登录账号 {self.account_id} 且 QMT_SESSION_ID 正确'
+                    )
+                    return
+                _QMT_CONN['subscribed'].add(self.account_id)
+
+            asset = trader.query_stock_asset(self._account)
+            if asset is None:
+                # 若缓存连接已失效，重置后重连试一次
+                _reset_qmt_conn()
+                trader = _get_qmt_trader(self.qmt_path, self.session_id)
+                sub_ret = trader.subscribe(self._account)
+                if sub_ret != 0:
+                    self.auth_stage = 'subscribe_failed'
+                    self.connection_error = f'资金账号重连订阅失败(code={sub_ret})：请确认 miniQMT 已登录账号 {self.account_id}'
+                    return
+                _QMT_CONN['subscribed'].add(self.account_id)
+                asset = trader.query_stock_asset(self._account)
+                if asset is None:
+                    self.auth_stage = 'asset_query_failed'
+                    self.connection_error = f'资金账号 {self.account_id} 资产查询为空：请确认客户端已登录且账号填写正确'
+                    return
+
+            self._trader = trader
             self._connected = True
-            logger.info('QMT 已连接: account=%s path=%s', account_id, self.qmt_path)
+            self.auth_stage = 'authenticated'
+            self.connection_error = None
+            logger.info('QMT 认证成功: account=%s path=%s session=%s',
+                        self.account_id, self.qmt_path, self.session_id)
         except Exception as e:
-            logger.error('QMT 连接失败: %s', e)
-            self.connection_error = 'miniQMT 客户端未启动或未登录：请打开券商 miniQMT 极简模式并登录账户后重试'
+            logger.error('QMT 认证失败: %s', e)
+            self.auth_stage = 'connect_failed'
+            self.connection_error = f'miniQMT 连接认证失败：{e}'
 
     # ---------- 内部工具 ----------
     def _direction_name(self, d):
@@ -326,12 +414,32 @@ class QmtBroker:
             return 'sell'
         return str(d)
 
+    def _order_status_name(self, raw_status):
+        """将 xtconstant 委托状态码映射为本地 Order 状态名。"""
+        mapping = {
+            getattr(xtconstant, 'ORDER_UNREPORTED', None): 'submitted',
+            getattr(xtconstant, 'ORDER_WAIT_REPORTING', None): 'submitted',
+            getattr(xtconstant, 'ORDER_REPORTED', None): 'submitted',
+            getattr(xtconstant, 'ORDER_REPORTED_CANCEL', None): 'submitted',
+            getattr(xtconstant, 'ORDER_PARTSUCC_CANCEL', None): 'partial_filled',
+            getattr(xtconstant, 'ORDER_PART_CANCEL', None): 'cancelled',
+            getattr(xtconstant, 'ORDER_CANCELED', None): 'cancelled',
+            getattr(xtconstant, 'ORDER_PART_SUCC', None): 'partial_filled',
+            getattr(xtconstant, 'ORDER_SUCCEEDED', None): 'filled',
+            getattr(xtconstant, 'ORDER_JUNK', None): 'rejected',
+        }
+        return mapping.get(raw_status, str(raw_status).lower())
+
     def _not_ready(self):
-        return {'success': False, 'message': 'QMT 未连接或未安装 xt_trader', 'order_id': None}
+        return {'success': False, 'message': self.connection_error or 'QMT 未连接或未通过认证', 'order_id': None}
 
     def connection_status(self):
-        """返回连接状态与失败原因，供前端展示具体指引。"""
-        return {'connected': self._connected, 'reason': self.connection_error}
+        """返回连接与认证状态，供命令行/前端展示诊断信息。"""
+        return {
+            'connected': self._connected,
+            'stage': self.auth_stage,
+            'reason': self.connection_error,
+        }
 
     # ---------- 接口方法 ----------
     def place_order(self, stock_code, direction, price, quantity, order_type='limit', dry_run=False):
@@ -343,20 +451,17 @@ class QmtBroker:
             return self._not_ready()
         price = float(price)
         quantity = int(quantity)
-        order_type_flag = xtconstant.FIX_PRICE if order_type == 'limit' else xtconstant.LATEST_PRICE
+        qmt_code = _to_qmt_code(stock_code)
+        local_code = _from_qmt_code(stock_code)
+        op_type = xtconstant.STOCK_BUY if direction == 'buy' else xtconstant.STOCK_SELL
+        price_type = xtconstant.FIX_PRICE if order_type == 'limit' else xtconstant.LATEST_PRICE
         try:
-            if direction == 'buy':
-                order_id = self._trader.buy(
-                    self._account, stock_code, price, quantity,
-                    strategy_name='auto_mint', order_type=order_type_flag,
-                    volume_type=xtconstant.VOLUME_CURRENT)
-            else:
-                order_id = self._trader.sell(
-                    self._account, stock_code, price, quantity,
-                    strategy_name='auto_mint', order_type=order_type_flag,
-                    volume_type=xtconstant.VOLUME_CURRENT)
-            if not order_id:
-                return {'success': False, 'message': '下单被拒（未登录/无权限/参数错误）', 'order_id': None}
+            order_id = self._trader.order_stock(
+                self._account, qmt_code, op_type, quantity,
+                price_type, price, 'auto_mint', '',
+            )
+            if not order_id or int(order_id) <= 0:
+                return {'success': False, 'message': f'下单被拒（返回单号={order_id}，请检查资金/可卖股数/交易时段）', 'order_id': None}
             now = datetime.now()
             return {
                 'success': True,
@@ -365,7 +470,7 @@ class QmtBroker:
                 'order': {
                     'order_id': str(order_id),
                     'account_id': self.account_id,
-                    'stock_code': stock_code,
+                    'stock_code': local_code,
                     'direction': direction,
                     'order_type': order_type,
                     'price': price,
@@ -386,11 +491,11 @@ class QmtBroker:
 
     def cancel_order(self, order_id):
         if not self._connected:
-            return {'success': False, 'message': 'QMT 未连接'}
+            return {'success': False, 'message': self.connection_error or 'QMT 未连接'}
         try:
-            ret = self._trader.cancel_order(self._account, int(order_id))
+            ret = self._trader.cancel_order_stock(self._account, int(order_id))
             if ret == 0:
-                return {'success': True, 'message': '撤单成功'}
+                return {'success': True, 'message': '撤单请求已发送'}
             return {'success': False, 'message': f'撤单失败，返回码={ret}'}
         except Exception as e:
             logger.error('QMT 撤单异常: %s', e)
@@ -400,7 +505,11 @@ class QmtBroker:
         if not self._connected:
             return {'account_id': self.account_id, 'total_assets': 0.0, 'cash': 0.0,
                     'frozen_cash': 0.0, 'available_cash': 0.0, 'market_value': 0.0, 'positions': []}
-        asset = self._trader.query_asset(self._account)
+        asset = self._trader.query_stock_asset(self._account)
+        if asset is None:
+            return {'account_id': self.account_id, 'total_assets': 0.0, 'cash': 0.0,
+                    'frozen_cash': 0.0, 'available_cash': 0.0, 'market_value': 0.0, 'positions': []}
+        # XtAsset.cash 为可用资金，frozen_cash 为冻结资金
         cash = float(getattr(asset, 'cash', 0) or 0)
         frozen = float(getattr(asset, 'frozen_cash', 0) or 0)
         mv = float(getattr(asset, 'market_value', 0) or 0)
@@ -408,15 +517,20 @@ class QmtBroker:
         positions = []
         for p in (self._trader.query_stock_positions(self._account) or []):
             qty = int(getattr(p, 'volume', 0) or 0)
-            cur = float(getattr(p, 'current_price', 0) or 0)
+            if qty <= 0:
+                continue
+            avail = int(getattr(p, 'can_use_volume', 0) or 0)
             cost = float(getattr(p, 'open_price', 0) or 0)
             pmv = float(getattr(p, 'market_value', 0) or 0)
-            pnl = float(getattr(p, 'profit', 0) or 0)
-            pnl_pct = float(getattr(p, 'profit_pct', 0) or 0) if getattr(p, 'profit_pct', None) is not None else (
-                (cur - cost) / cost * 100 if cost else 0.0)
+            cur = float(getattr(p, 'current_price', 0) or 0) or (pmv / qty if qty else 0.0)
+            raw_pnl = getattr(p, 'profit', None)
+            pnl = float(raw_pnl) if raw_pnl is not None else (pmv - cost * qty)
+            raw_pct = getattr(p, 'profit_pct', None)
+            pnl_pct = float(raw_pct) if raw_pct is not None else ((cur - cost) / cost * 100 if cost else 0.0)
             positions.append({
-                'stock_code': getattr(p, 'stock_code', ''),
+                'stock_code': _from_qmt_code(getattr(p, 'stock_code', '')),
                 'quantity': qty,
+                'available_quantity': avail,
                 'avg_cost': cost,
                 'current_price': cur,
                 'market_value': pmv,
@@ -428,7 +542,7 @@ class QmtBroker:
             'total_assets': total,
             'cash': cash,
             'frozen_cash': frozen,
-            'available_cash': float(cash - frozen),
+            'available_cash': cash,
             'market_value': mv,
             'positions': positions,
         }
@@ -437,15 +551,19 @@ class QmtBroker:
         if not self._connected:
             return []
         orders = []
-        for o in (self._trader.query_orders(self._account) or []):
+        for o in (self._trader.query_stock_orders(self._account) or []):
+            qty = int(getattr(o, 'order_volume', getattr(o, 'volume', 0)) or 0)
+            filled = int(getattr(o, 'traded_volume', getattr(o, 'filled_volume', 0)) or 0)
+            raw_st = getattr(o, 'order_status', getattr(o, 'status', ''))
+            st = self._order_status_name(raw_st)
             orders.append({
                 'order_id': str(getattr(o, 'order_id', '')),
-                'stock_code': getattr(o, 'stock_code', ''),
-                'direction': self._direction_name(getattr(o, 'direction', 0)),
+                'stock_code': _from_qmt_code(getattr(o, 'stock_code', '')),
+                'direction': self._direction_name(getattr(o, 'order_type', getattr(o, 'direction', 0))),
                 'price': float(getattr(o, 'price', 0) or 0),
-                'quantity': int(getattr(o, 'volume', 0) or 0),
-                'filled_quantity': int(getattr(o, 'filled_volume', 0) or 0),
-                'status': str(getattr(o, 'status', '')),
+                'quantity': qty,
+                'filled_quantity': filled,
+                'status': st,
             })
         if status:
             orders = [x for x in orders if x['status'] == status]
@@ -455,19 +573,25 @@ class QmtBroker:
         if not self._connected:
             return []
         trades = []
-        for t in (self._trader.query_trades(self._account) or []):
-            raw = getattr(t, 'trade_time', None)
-            ts = raw if isinstance(raw, datetime) else datetime.now()
-            qty = int(getattr(t, 'volume', 0) or 0)
-            price = float(getattr(t, 'price', 0) or 0)
+        for t in (self._trader.query_stock_trades(self._account) or []):
+            raw_ts = getattr(t, 'traded_time', getattr(t, 'trade_time', None))
+            if isinstance(raw_ts, datetime):
+                ts = raw_ts
+            elif isinstance(raw_ts, (int, float)) and raw_ts > 0:
+                ts = datetime.fromtimestamp(raw_ts)
+            else:
+                ts = datetime.now()
+            qty = int(getattr(t, 'traded_volume', getattr(t, 'volume', 0)) or 0)
+            price = float(getattr(t, 'traded_price', getattr(t, 'price', 0)) or 0)
+            amt = float(getattr(t, 'traded_amount', 0) or 0) or (price * qty)
             trades.append({
-                'trade_id': str(getattr(t, 'trade_id', '')),
+                'trade_id': str(getattr(t, 'traded_id', getattr(t, 'trade_id', ''))),
                 'order_id': str(getattr(t, 'order_id', '')),
-                'stock_code': getattr(t, 'stock_code', ''),
-                'direction': self._direction_name(getattr(t, 'direction', 0)),
+                'stock_code': _from_qmt_code(getattr(t, 'stock_code', '')),
+                'direction': self._direction_name(getattr(t, 'order_type', getattr(t, 'direction', 0))),
                 'price': price,
                 'quantity': qty,
-                'amount': price * qty,
+                'amount': amt,
                 'commission': float(getattr(t, 'commission', 0) or 0),
                 'stamp_duty': 0.0,
                 'timestamp': ts,
@@ -477,8 +601,9 @@ class QmtBroker:
     def get_position(self, stock_code):
         if not self._connected:
             return None
+        target = _from_qmt_code(stock_code)
         for p in (self._trader.query_stock_positions(self._account) or []):
-            if getattr(p, 'stock_code', '') == stock_code:
+            if _from_qmt_code(getattr(p, 'stock_code', '')) == target:
                 return p
         return None
 
@@ -487,7 +612,7 @@ class QmtBroker:
         return None
 
     def sync_to_db(self, account):
-        """将券商侧持仓同步进本地 Position 模型（可选，建议由定时任务调用）。"""
+        """将券商侧持仓同步进本地 Position 模型（保留真实 T+1 可卖股数）。"""
         from trading.models import Position
         from data.models import Stock
         info = self.get_account_info()
@@ -503,7 +628,7 @@ class QmtBroker:
                 account=account, stock=stock,
                 defaults={
                     'quantity': p['quantity'],
-                    'available_quantity': p['quantity'],
+                    'available_quantity': p['available_quantity'],
                     'avg_cost': p['avg_cost'],
                     'current_price': p['current_price'],
                     'market_value': p['market_value'],

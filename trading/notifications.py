@@ -35,8 +35,18 @@ class LogNotifier(Notifier):
     """默认后端：追加写入日志文件，零依赖、永远可用。"""
 
     def __init__(self, path=None):
-        base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        self.path = path or os.path.join(base, 'logs', 'notifications.log')
+        if path:
+            self.path = path
+        else:
+            try:
+                from django.conf import settings
+                log_dir = str(getattr(settings, 'LOG_DIR', ''))
+            except Exception:
+                log_dir = ''
+            if not log_dir:
+                base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                log_dir = os.path.join(base, 'logs')
+            self.path = os.path.join(log_dir, 'notifications.log')
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
 
     def notify(self, title, message, level='info', account=None):

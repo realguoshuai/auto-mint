@@ -25,6 +25,7 @@ from trading.reconcile import reconcile_account
 from trading.models import Account
 from trading.notifications import notify
 from trading.broker import get_broker
+from trading.risk import is_trading_day, is_trading_session
 
 logger = logging.getLogger(__name__)
 
@@ -125,8 +126,12 @@ class Command(BaseCommand):
             self.stdout.write(self.style.WARNING('无开启自动交易的账户，守护进程无事可做。'))
             return
 
-        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-        lock_path = os.path.join(root, 'logs', 'auto_mint_daemon.lock')
+        from django.conf import settings as _settings
+        log_dir = str(getattr(_settings, 'LOG_DIR', ''))
+        if not log_dir:
+            root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+            log_dir = os.path.join(root, 'logs')
+        lock_path = os.path.join(log_dir, 'auto_mint_daemon.lock')
         lock = _SingleInstance(lock_path)
         if not lock.acquire():
             self.stderr.write(self.style.ERROR(f'已有守护进程在运行（锁文件 {lock_path}），退出。'))
@@ -154,71 +159,78 @@ class Command(BaseCommand):
         last_monitor = {}
         fail_count = {}
         alerted = {}
+        idle_logged_date = None
         try:
             while not self._stop:
                 now = time.time()
-                today = timezone.localdate()
+                now_local = timezone.localtime()
+                today = now_local.date()
 
                 # 每轮重新取账户：panic / 手动关闭 auto_execute 后立即生效（不再自动报单）
                 accounts = list(acc_filter)
-                for acc in accounts:
-                    if not acc.auto_execute:
-                        continue
-                    broker, connected, reason = self._broker_health(acc)
-                    if not connected:
-                        # 断线即停：跳过本轮，节流告警，累计失败
-                        self._maybe_alert(alerted, acc, '券商连接断开',
-                                          f'{acc.name}：{reason or "未连接"}，已暂停自动交易（恢复后自动续跑）', level='error')
-                        fail_count[acc.account_id] = fail_count.get(acc.account_id, 0) + 1
-                        # 断线达阈值：永久关闭该账户自动交易，需人工排查后重开
-                        if fail_count[acc.account_id] >= max_failures:
-                            acc.auto_execute = False
-                            acc.save(update_fields=['auto_execute'])
-                            notify('自动交易已停止', f'{acc.name} 连续 {max_failures} 次连接失败，已关闭自动交易', level='error', account=acc.account_id)
-                            self.stdout.write(self.style.ERROR(f'[{acc.name}] 连续连接失败达阈值，已关闭自动交易'))
-                        continue
-
-                    # —— 交易轮 ——
-                    if now - last_trade.get(acc.account_id, 0) >= trade_interval:
-                        try:
-                            executed, synced = run_trade_cycle(acc, side, dry_run=dry_run)
-                            fail_count[acc.account_id] = 0
-                            if executed or synced:
-                                self.stdout.write(f'[{acc.name}] 交易轮：执行 {executed} 笔 / 同步 {synced}')
-                        except Exception as e:
-                            logger.exception('交易轮异常 account=%s', acc.account_id)
-                            self._maybe_alert(alerted, acc, '交易轮异常', f'{acc.name}: {e}', level='error')
+                if not is_trading_session(now_local):
+                    if idle_logged_date != today:
+                        self.stdout.write(f'[{now_local.strftime("%Y-%m-%d %H:%M:%S")}] 非连续竞价时段，守护进程待机中...')
+                        idle_logged_date = today
+                else:
+                    idle_logged_date = None
+                    for acc in accounts:
+                        if not acc.auto_execute:
+                            continue
+                        broker, connected, reason = self._broker_health(acc)
+                        if not connected:
+                            # 断线即停：跳过本轮，节流告警，累计失败
+                            self._maybe_alert(alerted, acc, '券商连接断开',
+                                              f'{acc.name}：{reason or "未连接"}，已暂停自动交易（恢复后自动续跑）', level='error')
                             fail_count[acc.account_id] = fail_count.get(acc.account_id, 0) + 1
+                            # 断线达阈值：永久关闭该账户自动交易，需人工排查后重开
                             if fail_count[acc.account_id] >= max_failures:
                                 acc.auto_execute = False
                                 acc.save(update_fields=['auto_execute'])
-                                notify('自动交易已停止', f'{acc.name} 连续 {max_failures} 次失败，已关闭自动交易（请排查后手动重开）', level='error', account=acc.account_id)
-                                self.stdout.write(self.style.ERROR(f'[{acc.name}] 连续失败达阈值，已关闭自动交易'))
-                        last_trade[acc.account_id] = now
+                                notify('自动交易已停止', f'{acc.name} 连续 {max_failures} 次连接失败，已关闭自动交易', level='error', account=acc.account_id)
+                                self.stdout.write(self.style.ERROR(f'[{acc.name}] 连续连接失败达阈值，已关闭自动交易'))
+                            continue
 
-                    # —— 风控轮 ——
-                    if now - last_monitor.get(acc.account_id, 0) >= monitor_interval:
-                        try:
-                            results = manage_positions(account_id=acc.account_id,
-                                                       dry_run=dry_run and acc.broker != 'mock')
-                            for item in results:
-                                aacc = item['account']
-                                for a in item['actions']:
-                                    if a.get('ok') and a.get('action'):
-                                        msg = f'{a["stock_code"]} 现价={a["price"]} 可用={a["available"]} 单号={a.get("order_id")}'
-                                        self.stdout.write(self.style.WARNING(f'[{aacc}] 风控离场：{a["action"]} {msg}'))
-                                        notify(f'风控离场触发：{a["action"]}', msg, level='warning', account=aacc)
-                                    elif a.get('error'):
-                                        logger.error('风控轮错误 account=%s: %s', aacc, a['error'])
-                        except Exception as e:
-                            logger.exception('风控轮异常 account=%s', acc.account_id)
-                            self._maybe_alert(alerted, acc, '风控轮异常', f'{acc.name}: {e}', level='error')
-                        last_monitor[acc.account_id] = now
+                        # —— 交易轮 ——
+                        if now - last_trade.get(acc.account_id, 0) >= trade_interval:
+                            try:
+                                executed, synced = run_trade_cycle(acc, side, dry_run=dry_run)
+                                fail_count[acc.account_id] = 0
+                                if executed or synced:
+                                    self.stdout.write(f'[{acc.name}] 交易轮：执行 {executed} 笔 / 同步 {synced}')
+                            except Exception as e:
+                                logger.exception('交易轮异常 account=%s', acc.account_id)
+                                self._maybe_alert(alerted, acc, '交易轮异常', f'{acc.name}: {e}', level='error')
+                                fail_count[acc.account_id] = fail_count.get(acc.account_id, 0) + 1
+                                if fail_count[acc.account_id] >= max_failures:
+                                    acc.auto_execute = False
+                                    acc.save(update_fields=['auto_execute'])
+                                    notify('自动交易已停止', f'{acc.name} 连续 {max_failures} 次失败，已关闭自动交易（请排查后手动重开）', level='error', account=acc.account_id)
+                                    self.stdout.write(self.style.ERROR(f'[{acc.name}] 连续失败达阈值，已关闭自动交易'))
+                            last_trade[acc.account_id] = now
+
+                        # —— 风控轮 ——
+                        if now - last_monitor.get(acc.account_id, 0) >= monitor_interval:
+                            try:
+                                results = manage_positions(account_id=acc.account_id,
+                                                           dry_run=dry_run and acc.broker != 'mock')
+                                for item in results:
+                                    aacc = item['account']
+                                    for a in item['actions']:
+                                        if a.get('ok') and a.get('action'):
+                                            msg = f'{a["stock_code"]} 现价={a["price"]} 可用={a["available"]} 单号={a.get("order_id")}'
+                                            self.stdout.write(self.style.WARNING(f'[{aacc}] 风控离场：{a["action"]} {msg}'))
+                                            notify(f'风控离场触发：{a["action"]}', msg, level='warning', account=aacc)
+                                        elif a.get('error'):
+                                            logger.error('风控轮错误 account=%s: %s', aacc, a['error'])
+                            except Exception as e:
+                                logger.exception('风控轮异常 account=%s', acc.account_id)
+                                self._maybe_alert(alerted, acc, '风控轮异常', f'{acc.name}: {e}', level='error')
+                            last_monitor[acc.account_id] = now
 
                 # 日终对账：交易日 15:00 后，且当日尚未对账（仅对仍开启 auto_execute 的账户）
                 if do_reconcile:
-                    now_local = timezone.localtime()
-                    after_close = now_local.hour >= 15 and now_local.weekday() < 5
+                    after_close = now_local.hour >= 15 and is_trading_day(today)
                     if after_close and reconcile_done_date != today:
                         for acc in accounts:
                             if not acc.auto_execute:

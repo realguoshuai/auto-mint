@@ -136,12 +136,14 @@ class BacktestViewSet(viewsets.ModelViewSet):
             backtest.completed_at = datetime.now()
             backtest.save()
 
-            # 保存交易记录
+            # 保存交易记录（批量写入避免 N+1）
             backtest.trades.all().delete()
+            stock_map = {s.code: s for s in Stock.objects.all()}
+            trade_objs = []
             for t in result.get('trades', []):
-                stock = Stock.objects.filter(code=t.get('stock_code', '')).first()
+                stock = stock_map.get(t.get('stock_code', ''))
                 if stock:
-                    BacktestTrade.objects.create(
+                    trade_objs.append(BacktestTrade(
                         backtest=backtest,
                         stock=stock,
                         direction=t['direction'],
@@ -153,12 +155,14 @@ class BacktestViewSet(viewsets.ModelViewSet):
                         timestamp=t['timestamp'],
                         profit_loss=t.get('profit_loss', 0),
                         profit_loss_pct=t.get('profit_loss_pct', 0),
-                    )
+                    ))
+            if trade_objs:
+                BacktestTrade.objects.bulk_create(trade_objs, batch_size=500)
 
-            # 保存资金曲线
+            # 保存资金曲线（唯一时间戳 + 批量写入）
             backtest.equity.all().delete()
-            for e in result.get('equity_curve', []):
-                BacktestEquity.objects.create(
+            equity_objs = [
+                BacktestEquity(
                     backtest=backtest,
                     timestamp=e['timestamp'],
                     equity=e['equity'],
@@ -166,6 +170,10 @@ class BacktestViewSet(viewsets.ModelViewSet):
                     market_value=e.get('market_value', 0),
                     drawdown=e.get('drawdown', 0),
                 )
+                for e in result.get('equity_curve', [])
+            ]
+            if equity_objs:
+                BacktestEquity.objects.bulk_create(equity_objs, batch_size=500)
 
             return Response({
                 'message': '回测完成',
@@ -175,10 +183,15 @@ class BacktestViewSet(viewsets.ModelViewSet):
                     'total_return': result['total_return'],
                     'annual_return': result.get('annual_return', 0),
                     'sharpe_ratio': result['sharpe_ratio'],
+                    'sortino_ratio': result.get('sortino_ratio', 0),
+                    'calmar_ratio': result.get('calmar_ratio', 0),
                     'max_drawdown': result['max_drawdown'],
                     'win_rate': result['win_rate'],
                     'profit_loss_ratio': result['profit_loss_ratio'],
                     'total_trades': result['total_trades'],
+                    'total_commission': result.get('total_commission', 0),
+                    'total_stamp_duty': result.get('total_stamp_duty', 0),
+                    'total_transfer': result.get('total_transfer', 0),
                 }
             })
 
